@@ -1,0 +1,9 @@
+{
+  "name": "Zip-It",
+  "subdomain": "zipit.michels.world",
+  "tagline": "The Zipper for your Files",
+  "description": "Packt und entpackt ZIP/TAR/GZ mit Passwortschutz (AES/ZipCrypto) – inklusive Passwort-Wiederherstellung per CPU/GPU.",
+  "icon": "/icons/android-chrome-192x192.png",
+  "version": "0.8.0",
+  "tags": ["zip", "archiv", "passwort"]
+}
