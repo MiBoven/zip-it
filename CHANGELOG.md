@@ -1,5 +1,12 @@
 # Changelog
 
+### 0.9.0 — 2026-12-23 — Read RAR archives (RAR4 & RAR5) + RAR4 decompression
+- **Open and list RAR archives** — both the classic **RAR4** (1.5–4.x) and the newer **RAR5** format. Zip-It shows the entries (names, sizes, and whether an entry is encrypted) via a new self-written RAR reader (`rar.js`, clean-room, no third-party libraries)
+- **Extract uncompressed (stored) entries** from RAR4 and RAR5, with CRC-32 verification
+- **Decompress RAR4 / “v29” archives** (RAR 2.9 / 3.x compression) — a self-written LZ + multi-table Huffman decoder (Unpack29), validated against real-world archives (PDF, Word, ODT, …)
+- Multi-volume split files are detected and reported clearly. Not yet supported, each with a clear message: encrypted RAR entries, RAR5 compression, VM filters (delta / x86 / …) and PPMd, and the older v15 / v20 compression
+- Creating RAR is **not** planned (the RAR compressor is proprietary) — Zip-It reads RAR and continues to create ZIP / TAR / GZ
+
 ### 0.8.0 — 2026-11-15 — GPU-accelerated password recovery
 - Password recovery can now run on the **graphics card** via WebGPU (desktop, AES-256 archives): a **Use GPU** switch in the recovery dialog. A self-written WGSL compute shader does PBKDF2-HMAC-SHA1 (1000 iterations) for thousands of candidates per dispatch and checks the 2-byte verifier; the rare hits are confirmed on the CPU with the full HMAC
 - The shader **self-tests** against a known vector when enabled and **falls back to the CPU** automatically if WebGPU is unavailable or the test fails. The switch only appears for AES-256 archives on browsers that support it
