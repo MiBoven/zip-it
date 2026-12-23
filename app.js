@@ -1,7 +1,7 @@
 /* Zip-It — UI logic. All archive work happens in worker.js. */
 'use strict';
 
-const APP_VERSION = '0.12.0';
+const APP_VERSION = '0.13.0';
 const $ = (id) => document.getElementById(id);
 
 // ---------- Settings ----------
@@ -971,7 +971,7 @@ function renderArchive() {
   $('arcMeta').textContent = [arc.info.format, plural(files.length, 'file'), formatSize(arc.file.size) + ' → ' + formatSize(total)].join(' · ');
   $('unpackPwWrap').hidden = !encrypted;
   showEncVerdict(files);
-  $('recoverLink').hidden = !(encrypted && (arc.info.format === 'ZIP' || arc.info.format === 'RAR'));
+  $('recoverLink').hidden = !(encrypted && (arc.info.format === 'ZIP' || arc.info.format === 'RAR' || arc.info.format === 'RAR5'));
   $('downloadAllBtn').disabled = files.length === 0;
   $('extractFolderBtn').hidden = !canFolder;
   $('extractFolderBtn').disabled = files.length === 0;

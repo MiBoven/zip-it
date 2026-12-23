@@ -1,5 +1,10 @@
 # Changelog
 
+### 0.13.0 — 2026-12-23 — Open & recover encrypted RAR5 archives
+- **Open password-protected RAR5 archives** (AES-256): a self-written key derivation (PBKDF2-HMAC-SHA256, with a from-scratch SHA-256) and AES-256-CBC — clean-room. Works for stored and compressed entries, including delta/x86 filtered ones
+- **Password recovery for RAR5** too: it uses the archive's built-in password-check value, so candidates are tested without decrypting any file data (fast and content-independent)
+- Still to come: header-encrypted RAR (`-hp`) for both RAR4 and RAR5, solid RAR5, and the rarer ARM/audio filters and PPMd
+
 ### 0.12.0 — 2026-12-23 — RAR5 filters (delta & x86)
 - RAR5 archives that use a **delta** filter or an **x86 (E8/E8E9)** filter now decompress correctly — these are common for multimedia data and executables. Clean-room implementation, validated against dedicated test archives
 - Remaining RAR5 gaps: solid and encrypted archives, and the rarer ARM/audio filters — each is reported with a clear message

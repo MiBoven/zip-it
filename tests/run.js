@@ -181,6 +181,26 @@ async function testRar4Crypt() {
   ok(verify('nope') === false, 'verifier rejects wrong password');
 }
 
+// Optional: RAR5 encryption (AES-256 + PBKDF2-SHA256). rf-rar5-psw.rar (rarfile)
+// is encrypted with password "password"; content is "000\n001\n...".
+async function testRar5Crypt() {
+  const p = path.join(__dirname, '..', 'examples', '_dl', 'rf-rar5-psw.rar');
+  if (!fs.existsSync(p)) { console.log('RAR5 crypto: (fixture missing — skipped)'); return; }
+  console.log('RAR5 crypto: decrypt + verify');
+  const buf = fs.readFileSync(p);
+  const arc = await Rar.open(makeRead(buf), buf.length);
+  for (const e of arc.entries) {
+    if (e.dir) continue;
+    const out = await Rar.extract(arc, e, makeRead(buf), 'password');
+    ok(out.length === e.size && String.fromCharCode(...out.subarray(0, 8)) === '000\n001\n', `${e.path} decrypts to expected plaintext`);
+  }
+  let rejected = false;
+  try { await Rar.extract(arc, arc.entries[0], makeRead(buf), 'nope'); } catch (err) { rejected = err.code === 'WRONG_PASSWORD'; }
+  ok(rejected, 'wrong RAR5 password rejected');
+  const verify = await Rar.makeVerifier(arc.entries[0], makeRead(buf));
+  ok(verify('password') === true && verify('nope') === false, 'RAR5 verifier (password-check field)');
+}
+
 async function main() {
   // Ensure fixtures exist.
   if (!fs.existsSync(path.join(FIX, 'stored-rar4.rar'))) {
@@ -191,6 +211,7 @@ async function main() {
   await testUnpack29Local();
   await testUnpack50Local();
   await testRar4Crypt();
+  await testRar5Crypt();
   console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);
 }

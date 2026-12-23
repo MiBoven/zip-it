@@ -723,19 +723,26 @@ const Rar = (() => {
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16]);
   const AES_INV = (() => { const t = new Uint8Array(256); for (let i = 0; i < 256; i++) t[AES_SBOX[i]] = i; return t; })();
   function gmul(a, b) { let p = 0; for (let i = 0; i < 8; i++) { if (b & 1) p ^= a; const hi = a & 0x80; a = (a << 1) & 0xff; if (hi) a ^= 0x1b; b >>= 1; } return p & 0xff; }
-  function aesKeyExpansion(key) {
-    const w = new Uint8Array(176); w.set(key.subarray(0, 16));
-    const rcon = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
-    for (let i = 16; i < 176; i += 4) {
+  const AES_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36, 0x6c, 0xd8, 0xab, 0x4d];
+  function aesExpandKey(key) {
+    const nk = key.length / 4;           // 4 (AES-128) or 8 (AES-256)
+    const nr = nk + 6;                    // 10 or 14 rounds
+    const total = 16 * (nr + 1);
+    const w = new Uint8Array(total); w.set(key);
+    let rc = 0;
+    for (let i = nk * 4; i < total; i += 4) {
       let t0 = w[i - 4], t1 = w[i - 3], t2 = w[i - 2], t3 = w[i - 1];
-      if (i % 16 === 0) { const tmp = t0; t0 = AES_SBOX[t1] ^ rcon[(i / 16) - 1]; t1 = AES_SBOX[t2]; t2 = AES_SBOX[t3]; t3 = AES_SBOX[tmp]; }
-      w[i] = w[i - 16] ^ t0; w[i + 1] = w[i - 15] ^ t1; w[i + 2] = w[i - 14] ^ t2; w[i + 3] = w[i - 13] ^ t3;
+      if (i % (nk * 4) === 0) { const tmp = t0; t0 = AES_SBOX[t1] ^ AES_RCON[rc++]; t1 = AES_SBOX[t2]; t2 = AES_SBOX[t3]; t3 = AES_SBOX[tmp]; }
+      else if (nk > 6 && (i % (nk * 4)) === 16) { t0 = AES_SBOX[t0]; t1 = AES_SBOX[t1]; t2 = AES_SBOX[t2]; t3 = AES_SBOX[t3]; }
+      const b = i - nk * 4;
+      w[i] = w[b] ^ t0; w[i + 1] = w[b + 1] ^ t1; w[i + 2] = w[b + 2] ^ t2; w[i + 3] = w[b + 3] ^ t3;
     }
-    const rk = []; for (let r = 0; r < 11; r++) rk.push(w.subarray(r * 16, r * 16 + 16)); return rk;
+    const rk = []; for (let r = 0; r <= nr; r++) rk.push(w.subarray(r * 16, r * 16 + 16));
+    return { rk, nr };
   }
-  function aesDecryptBlock(block, rk, out) {
-    const s = out; for (let i = 0; i < 16; i++) s[i] = block[i] ^ rk[10][i];
-    for (let round = 9; round >= 0; round--) {
+  function aesDecryptBlock(block, rk, nr, out) {
+    const s = out; for (let i = 0; i < 16; i++) s[i] = block[i] ^ rk[nr][i];
+    for (let round = nr - 1; round >= 0; round--) {
       // InvShiftRows
       let t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
       t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
@@ -757,16 +764,99 @@ const Rar = (() => {
     }
   }
   function aesCbcDecrypt(data, key, iv) {
-    const rk = aesKeyExpansion(key);
+    const { rk, nr } = aesExpandKey(key);
     const n = data.length & ~15;
     const out = new Uint8Array(n), blk = new Uint8Array(16);
     let prev = iv;
     for (let off = 0; off < n; off += 16) {
-      aesDecryptBlock(data.subarray(off, off + 16), rk, blk);
+      aesDecryptBlock(data.subarray(off, off + 16), rk, nr, blk);
       for (let i = 0; i < 16; i++) out[off + i] = blk[i] ^ prev[i];
       prev = data.subarray(off, off + 16);
     }
     return out;
+  }
+
+  // --- SHA-256 / HMAC-SHA256 / PBKDF2 (for RAR5 key derivation) ---
+  const K256 = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]);
+  function sha256(msg) {
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a, h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const ml = msg.length;
+    const withPad = (((ml + 8) >> 6) + 1) << 6;
+    const b = new Uint8Array(withPad); b.set(msg); b[ml] = 0x80;
+    const bitLo = (ml * 8) >>> 0, bitHi = Math.floor(ml / 0x20000000);
+    b[withPad - 4] = (bitLo >>> 24) & 0xff; b[withPad - 3] = (bitLo >>> 16) & 0xff; b[withPad - 2] = (bitLo >>> 8) & 0xff; b[withPad - 1] = bitLo & 0xff;
+    b[withPad - 8] = (bitHi >>> 24) & 0xff; b[withPad - 7] = (bitHi >>> 16) & 0xff; b[withPad - 6] = (bitHi >>> 8) & 0xff; b[withPad - 5] = bitHi & 0xff;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < withPad; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = (b[off + i * 4] << 24) | (b[off + i * 4 + 1] << 16) | (b[off + i * 4 + 2] << 8) | b[off + i * 4 + 3];
+      for (let i = 16; i < 64; i++) {
+        const x = w[i - 15], y = w[i - 2];
+        const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+        const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+      }
+      let a = h0, bb = h1, c = h2, d = h3, e = h4, f = h5, g = h6, hh = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ ((~e) & g);
+        const t1 = (hh + S1 + ch + K256[i] + w[i]) | 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & bb) ^ (a & c) ^ (bb & c);
+        const t2 = (S0 + maj) | 0;
+        hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = bb; bb = a; a = (t1 + t2) | 0;
+      }
+      h0 = (h0 + a) | 0; h1 = (h1 + bb) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0; h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + hh) | 0;
+    }
+    const out = new Uint8Array(32), hs = [h0, h1, h2, h3, h4, h5, h6, h7];
+    for (let i = 0; i < 8; i++) { out[i * 4] = (hs[i] >>> 24) & 0xff; out[i * 4 + 1] = (hs[i] >>> 16) & 0xff; out[i * 4 + 2] = (hs[i] >>> 8) & 0xff; out[i * 4 + 3] = hs[i] & 0xff; }
+    return out;
+  }
+  function hmacSha256(key, msg) {
+    let k = key;
+    if (k.length > 64) k = sha256(k);
+    const pad = new Uint8Array(64); pad.set(k);
+    const ip = new Uint8Array(64 + msg.length), op = new Uint8Array(96);
+    for (let i = 0; i < 64; i++) { ip[i] = pad[i] ^ 0x36; op[i] = pad[i] ^ 0x5c; }
+    ip.set(msg, 64);
+    op.set(sha256(ip), 64);
+    return sha256(op);
+  }
+  function pbkdf2Sha256(pwd, salt, iters) {
+    const blk = new Uint8Array(salt.length + 4); blk.set(salt); blk[salt.length + 3] = 1;
+    let u = hmacSha256(pwd, blk);
+    const f = u.slice();
+    for (let i = 1; i < iters; i++) { u = hmacSha256(pwd, u); for (let k = 0; k < 32; k++) f[k] ^= u[k]; }
+    return f;
+  }
+  const te5 = new TextEncoder();
+  // RAR5 derives three values from one HMAC-SHA256 chain over (salt||0x00000001):
+  // the AES-256 key at 2^kdfCount iterations and a password-check value 32 iterations
+  // later, both as the running XOR of all U_i so far. The check is folded 32→8 bytes
+  // and matched against the stored field — a content-independent password test.
+  function rar5DeriveKeys(passwordStr, salt, kdfCount) {
+    const pwd = te5.encode(passwordStr);
+    const count = 1 << kdfCount;
+    const blk = new Uint8Array(salt.length + 4); blk.set(salt); blk[salt.length + 3] = 1;
+    let u = hmacSha256(pwd, blk);
+    const F = u.slice();
+    let key = count === 1 ? F.slice() : null, checkVal = null;
+    for (let n = 2; n <= count + 32; n++) {
+      u = hmacSha256(pwd, u);
+      for (let k = 0; k < 32; k++) F[k] ^= u[k];
+      if (n === count) key = F.slice();
+      if (n === count + 32) checkVal = F.slice();
+    }
+    const pswCheck = new Uint8Array(8);
+    for (let i = 0; i < 32; i++) pswCheck[i % 8] ^= checkVal[i];
+    return { key, pswCheck };
   }
 
   // RAR4 key derivation: password as UTF-16LE + 8-byte salt (if present),
@@ -798,24 +888,31 @@ const Rar = (() => {
     if (e.dir) return new Uint8Array(0);
     if (!e.rar5 && (e.flags & 0x03)) throw err('This file is split across multiple RAR volumes — not supported yet.', 'RAR_SPLIT_TODO');
     let data = await read(e.offset, e.csize);
+    let verified = false; // RAR5 password confirmed via the check field (its CRC is then "tweaked" and not directly comparable)
     if (e.encrypted) {
-      if (e.rar5) throw err('RAR5 encryption is not supported yet.', 'RAR_ENC_TODO');
       if (password == null || password === '') throw err('This archive is password-protected. Please enter the password.', 'NEED_PASSWORD');
-      const { key, iv } = rar4DeriveKeyIV(password, e.salt);
-      data = aesCbcDecrypt(data, key, iv);
+      if (e.rar5) {
+        if (!e.enc || !e.enc.iv) throw err('RAR5 header encryption is not supported yet.', 'RAR_ENC_TODO');
+        const { key, pswCheck } = rar5DeriveKeys(password, e.enc.salt, e.enc.kdfCount);
+        if (e.enc.check) { for (let i = 0; i < 8; i++) if (pswCheck[i] !== e.enc.check[i]) throw err('Wrong password.', 'WRONG_PASSWORD'); verified = true; }
+        data = aesCbcDecrypt(data, key, e.enc.iv);
+      } else {
+        const { key, iv } = rar4DeriveKeyIV(password, e.salt);
+        data = aesCbcDecrypt(data, key, iv);
+      }
     }
     try {
       const stored = e.rar5 ? e.method === 0 : e.method === 0x30;
       if (stored) {
         const out = (data.length === e.size ? data : data.subarray(0, e.size)).slice();
         if (out.length !== e.size) throw err('RAR: stored size mismatch.');
-        if ((!e.rar5 || e.hasCrc) && crc32(out) !== e.crc) throw err('RAR: CRC mismatch (damaged data).', 'CRC');
+        if ((!e.rar5 || e.hasCrc) && !verified && crc32(out) !== e.crc) throw err('RAR: CRC mismatch (damaged data).', 'CRC');
         return out;
       }
       if (e.rar5) {
         const out = unpack50(data, e.size);
         if (out.length !== e.size) throw err('RAR5: wrong decompressed size.');
-        if (e.hasCrc && crc32(out) !== e.crc) throw err('RAR5: CRC mismatch after decompression.', 'CRC');
+        if (e.hasCrc && !verified && crc32(out) !== e.crc) throw err('RAR5: CRC mismatch after decompression.', 'CRC');
         return out;
       }
       if (e.unpVer >= 29) {
@@ -836,7 +933,14 @@ const Rar = (() => {
   // (The 0x40000-round KDF dominates the cost — see rar4DeriveKeyIV / GPU later.)
   async function makeVerifier(e, read) {
     if (!e.encrypted) throw err('Entry is not encrypted.');
-    if (e.rar5) throw err('RAR5 recovery is not supported yet.', 'RAR5_TODO');
+    if (e.rar5) {
+      if (!e.enc || !e.enc.check) throw err('This RAR5 archive has no password-check field to recover against yet.', 'RAR5_TODO');
+      const salt = e.enc.salt, kdfCount = e.enc.kdfCount, check = e.enc.check;
+      return function verify(pwStr) {
+        try { const { pswCheck } = rar5DeriveKeys(pwStr, salt, kdfCount); for (let i = 0; i < 8; i++) if (pswCheck[i] !== check[i]) return false; return true; }
+        catch (_) { return false; }
+      };
+    }
     if (e.flags & 0x03) throw err('Split entry cannot be used for recovery.', 'RAR_SPLIT_TODO');
     const stored = e.method === 0x30;
     if (!stored && e.unpVer < 29) throw err('This RAR compression cannot be verified yet.', 'RAR_PACK_TODO');

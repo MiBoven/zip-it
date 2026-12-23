@@ -1468,8 +1468,7 @@ async function recover(file, spec, post) {
   } else if (arc.kind === 'rar') {
     const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
     if (!enc.length) throw fail('This archive is not password-protected.');
-    if (enc.some((e) => e.rar5)) throw fail('Password recovery for RAR5 is not supported yet.');
-    const usable = enc.filter((e) => e.size > 0 && !(e.flags & 0x03) && (e.method === 0x30 || e.unpVer >= 29));
+    const usable = enc.filter((e) => e.rar5 ? (e.enc && e.enc.check) : (e.size > 0 && !(e.flags & 0x03) && (e.method === 0x30 || e.unpVer >= 29)));
     if (!usable.length) throw fail('This RAR has no entry that passwords can be checked against yet (only empty, split, or filter/PPMd files).');
     usable.sort((a, b) => (a.csize || 0) - (b.csize || 0));
     const v = await Rar.makeVerifier(usable[0], arc.read);
