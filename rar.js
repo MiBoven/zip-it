@@ -564,15 +564,32 @@ const Rar = (() => {
       while (len-- > 0 && unpPtr < unpSize) { out[unpPtr++] = out[src++]; }
     }
 
+    // --- RAR5 filters (collected during decode, applied to the output afterwards) ---
+    const filters = [];
+    function readFilterData() {
+      const byteCount = (getbits() >> 14) + 1; addbits(2);
+      let v = 0; for (let i = 0; i < byteCount; i++) { v += (getbits() >> 8) << (i * 8); addbits(8); }
+      return v >>> 0;
+    }
+    function readFilter() {
+      const blockStart = readFilterData();
+      const blockLength = readFilterData();
+      const type = getbits() >> 13; addbits(3);
+      let channels = 0;
+      if (type === 0) { channels = (getbits() >> 11) + 1; addbits(5); } // delta
+      filters.push({ start: (unpPtr + blockStart) >>> 0, length: blockLength, type, channels });
+    }
+
     if (!readBlockHeader()) throw err('Solid RAR5 archives are not supported yet (this entry continues a previous one).', 'RAR_SOLID_TODO');
     readTables();
-    let guard = 0;
-    while (unpPtr < unpSize) {
+    let guard = 0, done = false;
+    while (!done && unpPtr < unpSize) {
       if (++guard > unpSize * 8 + 2000000) throw err('RAR5: no progress (corrupt?).');
       while ((inAddr * 8 + inBit) >= blockEndBit) {
-        if (lastBlockInFile) return out;
+        if (lastBlockInFile) { done = true; break; }
         if (readBlockHeader()) readTables();
       }
+      if (done) break;
       const slot = decodeNumber(LD);
       if (slot < 256) { out[unpPtr++] = slot; continue; }
       if (slot >= 262) {
@@ -594,7 +611,7 @@ const Rar = (() => {
         oldDist[3] = oldDist[2]; oldDist[2] = oldDist[1]; oldDist[1] = oldDist[0]; oldDist[0] = distance;
         lastLength = length; copyString(length, distance); continue;
       }
-      if (slot === 256) throw err('This RAR5 entry uses a filter — not supported yet.', 'RAR_FILTER_TODO');
+      if (slot === 256) { readFilter(); continue; }
       if (slot === 257) { if (lastLength !== 0) copyString(lastLength, oldDist[0]); continue; }
       const dn = slot - 258;
       const distance = oldDist[dn];
@@ -603,7 +620,43 @@ const Rar = (() => {
       const length = slotToLength(decodeNumber(RD));
       lastLength = length; copyString(length, distance);
     }
+    applyRar5Filters(out, filters);
     return out;
+  }
+
+  // Apply RAR5 unpack filters to the decoded output, in order.
+  // Types: 0 = delta, 1 = x86 E8, 2 = x86 E8/E9. ARM (3) and others are unsupported.
+  function applyRar5Filters(out, filters) {
+    for (const f of filters) {
+      const start = f.start, len = f.length;
+      if (start + len > out.length || len === 0) continue;
+      if (f.type === 0) {
+        const src = out.slice(start, start + len);
+        let srcPos = 0;
+        for (let ch = 0; ch < f.channels; ch++) {
+          let prev = 0;
+          for (let dest = ch; dest < len; dest += f.channels) { prev = (prev - src[srcPos++]) & 0xff; out[start + dest] = prev; }
+        }
+      } else if (f.type === 1 || f.type === 2) {
+        const FILESIZE = 0x1000000, cmp2 = f.type === 2 ? 0xe9 : 0xe8;
+        let i = 0;
+        while (i < len - 4) {
+          const b = out[start + i]; i++;
+          if (b === 0xe8 || b === cmp2) {
+            const off = (i + start) >>> 0;
+            const p = start + i;
+            const addr = (out[p] | (out[p + 1] << 8) | (out[p + 2] << 16) | (out[p + 3] << 24)) >>> 0;
+            let v = null;
+            if (addr & 0x80000000) { if (((addr + off) & 0x80000000) === 0) v = (addr + FILESIZE) >>> 0; }
+            else { if (((addr - FILESIZE) & 0x80000000) !== 0) v = (addr - off) >>> 0; }
+            if (v !== null) { out[p] = v & 0xff; out[p + 1] = (v >>> 8) & 0xff; out[p + 2] = (v >>> 16) & 0xff; out[p + 3] = (v >>> 24) & 0xff; }
+            i += 4;
+          }
+        }
+      } else {
+        throw err('This RAR5 entry uses an unsupported filter (ARM/audio) — not supported yet.', 'RAR_FILTER_TODO');
+      }
+    }
   }
 
   // =====================================================================

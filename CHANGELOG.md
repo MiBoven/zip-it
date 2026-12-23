@@ -1,5 +1,9 @@
 # Changelog
 
+### 0.12.0 — 2026-12-23 — RAR5 filters (delta & x86)
+- RAR5 archives that use a **delta** filter or an **x86 (E8/E8E9)** filter now decompress correctly — these are common for multimedia data and executables. Clean-room implementation, validated against dedicated test archives
+- Remaining RAR5 gaps: solid and encrypted archives, and the rarer ARM/audio filters — each is reported with a clear message
+
 ### 0.11.0 — 2026-12-23 — Decompress RAR5 archives
 - **Decompress RAR5 archives** (the modern RAR format, “v50” compression): a self-written LZ + Huffman decoder with slot-coded lengths and distances, validated against real multi-block archives — clean-room, no third-party libraries
 - Zip-It now reads both **RAR4 and RAR5**: listing, stored and compressed extraction (RAR4 also encrypted, with password recovery)
