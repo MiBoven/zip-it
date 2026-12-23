@@ -9,6 +9,9 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 const tdFatal = new TextDecoder('utf-8', { fatal: true });
 
+// RAR reader lives in its own module (clean-room, no third-party code).
+if (typeof importScripts === 'function') { try { importScripts('rar.js'); } catch (e) { /* RAR stays unavailable */ } }
+
 function fail(message, code) {
   const err = new Error(message);
   if (code) err.code = code;
@@ -1266,7 +1269,12 @@ async function openArchive(file) {
   const head = await read(0, 1024);
   const fmt = detectFormat(head, file.name);
   if (!fmt) throw fail('Unknown archive format. Supported: ZIP, TAR, TAR.GZ / TGZ, GZ, XZ / TAR.XZ, LZMA.');
-  if (['7z', 'rar', 'bzip2'].includes(fmt)) throw fail(`${fmt.toUpperCase()} archives are not supported yet. Supported: ZIP, TAR, TAR.GZ / TGZ, GZ, XZ / TAR.XZ, LZMA.`);
+  if (fmt === 'rar') {
+    if (typeof Rar === 'undefined') throw fail('RAR support failed to load.');
+    const info = await Rar.open(read, file.size);
+    return { format: info.version === 5 ? 'RAR5' : 'RAR', kind: 'rar', read, entries: info.entries };
+  }
+  if (['7z', 'bzip2'].includes(fmt)) throw fail(`${fmt.toUpperCase()} archives are not supported yet. Supported: ZIP, TAR, TAR.GZ / TGZ, GZ, XZ / TAR.XZ, LZMA.`);
   if (fmt === 'zip') return { format: 'ZIP', kind: 'zip', read, entries: await openZip(read, file.size) };
   if (fmt === 'tar') return { format: 'TAR', kind: 'tar', read, entries: await openTar(read, file.size) };
   if (fmt === 'xz' || fmt === 'lzma') {
@@ -1302,6 +1310,7 @@ async function extractEntry(arc, index, password) {
   const e = arc.entries[index];
   if (!e || e.dir) throw fail('Entry not found.');
   if (arc.kind === 'zip') return extractZipEntry(arc, e, password);
+  if (arc.kind === 'rar') return Rar.extract(arc, e, arc.read, password);
   const data = await arc.read(e.offset, e.size);
   return arc.mem ? data.slice() : data;
 }

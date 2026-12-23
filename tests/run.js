@@ -1,0 +1,118 @@
+/* Zip-It RAR tests. Run: node tests/run.js
+ * Generates fixtures if missing, then checks rar.js listing + extraction,
+ * and cross-checks the listing against 7-Zip when available.
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const Rar = require('../rar.js');
+
+const FIX = path.join(require('os').tmpdir(), 'ziprar-fixtures');
+let pass = 0, fail = 0;
+function ok(cond, msg) { if (cond) { pass++; } else { fail++; console.error('  FAIL:', msg); } }
+
+function makeRead(buf) {
+  return async (off, len) => Uint8Array.prototype.slice.call(new Uint8Array(buf.buffer, buf.byteOffset, buf.length), off, off + len);
+}
+
+function sevenZip() {
+  for (const p of ['C:/Program Files/7-Zip/7z.exe', '7z', '7za', '7zz']) {
+    try { execFileSync(p, ['i'], { stdio: 'ignore' }); return p; } catch (e) { /* try next */ }
+  }
+  return null;
+}
+
+async function testStoredRar4() {
+  console.log('RAR4 stored: listing + extraction');
+  const file = path.join(FIX, 'stored-rar4.rar');
+  const expected = JSON.parse(fs.readFileSync(path.join(FIX, 'stored-rar4.expected.json'), 'utf8'));
+  const buf = fs.readFileSync(file);
+  const read = makeRead(buf);
+
+  // sniff
+  const head = buf.subarray(0, 8);
+  ok(Rar.sniff(head) === 'rar4', 'sniff → rar4');
+
+  const arc = await Rar.open(read, buf.length);
+  ok(arc.version === 4, 'version 4');
+  ok(arc.entries.length === expected.length, `entry count ${arc.entries.length} == ${expected.length}`);
+
+  for (let i = 0; i < expected.length; i++) {
+    const e = arc.entries[i], x = expected[i];
+    ok(e.path === x.name, `name[${i}] ${e.path} == ${x.name}`);
+    ok(e.size === x.size, `size[${i}] ${e.size} == ${x.size}`);
+    ok(e.crc === (x.crc >>> 0), `crc[${i}] ${e.crc} == ${x.crc >>> 0}`);
+    ok(e.method === 0x30, `method[${i}] stored`);
+    ok(!e.encrypted, `not encrypted[${i}]`);
+    const data = await Rar.extract(arc, e, read);
+    ok(data.length === x.size, `extract size[${i}] ${data.length} == ${x.size}`);
+    ok(Rar.crc32(data) === (x.crc >>> 0), `extract crc[${i}]`);
+  }
+
+  // Cross-check against 7-Zip listing (names only).
+  const sz = sevenZip();
+  if (sz) {
+    const out = execFileSync(sz, ['l', '-ba', file], { encoding: 'utf8' });
+    const names7z = out.trim().split(/\r?\n/).map((l) => l.trim().split(/\s+/).slice(5).join(' ')).filter(Boolean).sort();
+    const namesOurs = arc.entries.map((e) => e.path).sort();
+    ok(JSON.stringify(names7z) === JSON.stringify(namesOurs), `7z names match: 7z=${JSON.stringify(names7z)} ours=${JSON.stringify(namesOurs)}`);
+  } else {
+    console.log('  (7-Zip not found — skipped cross-check)');
+  }
+}
+
+// Parse `7z l -slt` into per-file records (those having a Size field).
+function sevenZipList(sz, file) {
+  const out = execFileSync(sz, ['l', '-slt', file], { encoding: 'utf8' });
+  const blocks = out.split(/\r?\n\r?\n/);
+  const recs = [];
+  for (const b of blocks) {
+    const rec = {};
+    for (const line of b.split(/\r?\n/)) {
+      const m = line.match(/^(.+?) = (.*)$/);
+      if (m) rec[m[1].trim()] = m[2].trim();
+    }
+    if ('Size' in rec && 'Path' in rec) recs.push(rec);
+  }
+  return recs;
+}
+
+async function testRar5Examples() {
+  const dir = path.join(__dirname, '..', 'examples');
+  if (!fs.existsSync(dir)) { console.log('RAR5 examples: (examples/ missing — skipped)'); return; }
+  const sz = sevenZip();
+  const files = fs.readdirSync(dir).filter((f) => /\.rar$/i.test(f));
+  for (const f of files) {
+    console.log(`RAR5 example: ${f} (parser vs 7-Zip)`);
+    const buf = fs.readFileSync(path.join(dir, f));
+    if (Rar.sniff(buf.subarray(0, 8)) !== 'rar5') { console.log('  (not RAR5 — skipped)'); continue; }
+    const arc = await Rar.open(makeRead(buf), buf.length);
+    ok(arc.version === 5, `${f}: version 5`);
+    ok(arc.entries.length > 0, `${f}: has entries`);
+    if (!sz) { console.log('  (7-Zip not found — structural check only)'); continue; }
+    const recs = sevenZipList(sz, path.join(dir, f));
+    const byName = {};
+    for (const r of recs) byName[r.Path.replace(/\\/g, '/')] = r;
+    ok(arc.entries.length === recs.length, `${f}: count ${arc.entries.length} == ${recs.length}`);
+    for (const e of arc.entries) {
+      const r = byName[e.path];
+      ok(!!r, `${f}: 7z knows ${e.path}`);
+      if (!r) continue;
+      ok(e.size === Number(r.Size), `${f}:${e.path} size ${e.size} == ${r.Size}`);
+      ok(e.encrypted === (r.Encrypted === '+'), `${f}:${e.path} encrypted ${e.encrypted} == ${r.Encrypted}`);
+    }
+  }
+}
+
+async function main() {
+  // Ensure fixtures exist.
+  if (!fs.existsSync(path.join(FIX, 'stored-rar4.rar'))) {
+    execFileSync(process.execPath, [path.join(__dirname, 'make-fixtures.js'), FIX], { stdio: 'inherit' });
+  }
+  await testStoredRar4();
+  await testRar5Examples();
+  console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
+  process.exit(fail === 0 ? 0 : 1);
+}
+main().catch((e) => { console.error(e); process.exit(2); });

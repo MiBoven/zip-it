@@ -9,6 +9,7 @@ const ASSETS = [
   '/worker.js',
   '/manifest.json',
   '/gpu-recover.js',
+  '/rar.js',
   '/data/common-passwords.txt',
   '/favicon.ico',
   '/icons/android-chrome-192x192.png',
