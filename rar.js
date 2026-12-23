@@ -244,6 +244,7 @@ const Rar = (() => {
     const ci = readVint(body, o); o = ci.next;
     const compInfo = ci.value;
     const version = compInfo & 0x3f;
+    const solid = !!(compInfo & 0x40);
     const method = (compInfo >> 7) & 7;                              // 0 = store
     const ho = readVint(body, o); o = ho.next;                       // host OS
     const nl = readVint(body, o); o = nl.next;
@@ -253,7 +254,7 @@ const Rar = (() => {
     const path = new TextDecoder('utf-8').decode(name).replace(/\\/g, '/');
     return {
       path, dir: !!(fileFlags & 0x0001), size: unpSize,
-      method, unpVer: 50 + version, crc: crc >>> 0, hasCrc,
+      method, unpVer: 50 + version, crc: crc >>> 0, hasCrc, solid,
       encrypted: !!enc, salt: enc ? enc.salt : null, enc, rar5: true,
     };
   }
@@ -465,6 +466,147 @@ const Rar = (() => {
   }
 
   // =====================================================================
+  // RAR5 decompressor (Unpack5): LZ + Huffman with slot-coded lengths/distances.
+  // Clean-room. Decodes into a buffer sized to the unpacked length (single file,
+  // so match distances never exceed the current position — no window wrap needed).
+  // VM filters (main slot 256) are not implemented yet and throw a clear error.
+  // =====================================================================
+  const NC5 = 306, DC5 = 64, LDC5 = 16, RC5 = 44, HUFF5 = NC5 + DC5 + LDC5 + RC5;
+
+  function unpack50(packed, unpSize) {
+    const data = new Uint8Array(packed.length + 8);
+    data.set(packed);
+    let inAddr = 0, inBit = 0;
+    function getbits() { const bf = (data[inAddr] << 16) | (data[inAddr + 1] << 8) | data[inAddr + 2]; return (bf >>> (8 - inBit)) & 0xffff; }
+    function getbits32() {
+      let r = ((data[inAddr] << 24) | (data[inAddr + 1] << 16) | (data[inAddr + 2] << 8) | data[inAddr + 3]) >>> 0;
+      r = (r << inBit) >>> 0;
+      if (inBit > 0) r = (r | (data[inAddr + 4] >>> (8 - inBit))) >>> 0;
+      return r >>> 0;
+    }
+    function addbits(n) { inBit += n; inAddr += inBit >> 3; inBit &= 7; }
+
+    const LD = newDec(), DD = newDec(), LDD = newDec(), RD = newDec(), BD = newDec();
+    let blockEndBit = 0, lastBlockInFile = false;
+
+    function decodeNumber(dec) {
+      const bf = getbits() & 0xfffe;
+      let L = 1;
+      while (L < 15 && bf >= dec.DecodeLen[L]) L++;
+      addbits(L);
+      let pos = dec.DecodePos[L] + (((bf - dec.DecodeLen[L - 1]) >>> (16 - L)));
+      if (pos >= dec.MaxNum) pos = 0;
+      return dec.DecodeNum[pos];
+    }
+
+    function readBlockHeader() {
+      addbits((8 - inBit) & 7); // blocks are byte-aligned
+      const flags = getbits() >> 8; addbits(8);
+      const byteCount = ((flags >> 3) & 3) + 1;
+      if (byteCount === 4) throw err('RAR5: bad block header size.', 'RAR5_HDR');
+      const savedSum = getbits() >> 8; addbits(8);          // checksum precedes the size bytes
+      let blockSize = 0, cs = 0x5a ^ flags;
+      for (let i = 0; i < byteCount; i++) { const b = getbits() >> 8; addbits(8); cs ^= b; blockSize |= b << (i * 8); }
+      if ((cs & 0xff) !== savedSum) throw err('RAR5: block header checksum mismatch.', 'RAR5_HDR');
+      lastBlockInFile = (flags & 0x40) !== 0;
+      const tablePresent = (flags & 0x80) !== 0;
+      // inAddr now points at the block's data (header is byte-aligned); blockSize counts data bytes.
+      blockEndBit = inAddr * 8 + (blockSize - 1) * 8 + ((flags & 7) + 1);
+      return tablePresent;
+    }
+
+    function readTables() {
+      const bitLength = new Uint8Array(20);
+      for (let i = 0; i < 20;) {
+        const len = getbits() >> 12; addbits(4);
+        if (len === 15) {
+          let zc = getbits() >> 12; addbits(4);
+          if (zc === 0) bitLength[i++] = 15;
+          else { zc += 2; while (zc-- > 0 && i < 20) bitLength[i++] = 0; }
+        } else bitLength[i++] = len;
+      }
+      makeDecodeTables(bitLength, 0, BD, 20);
+      const table = new Uint8Array(HUFF5);
+      for (let i = 0; i < HUFF5;) {
+        const num = decodeNumber(BD);
+        if (num < 16) { table[i++] = num; }
+        else if (num < 18) {
+          let n;
+          if (num === 16) { n = (getbits() >> 13) + 3; addbits(3); } else { n = (getbits() >> 9) + 11; addbits(7); }
+          if (i === 0) throw err('RAR5: invalid table.');
+          while (n-- > 0 && i < HUFF5) { table[i] = table[i - 1]; i++; }
+        } else {
+          let n;
+          if (num === 18) { n = (getbits() >> 13) + 3; addbits(3); } else { n = (getbits() >> 9) + 11; addbits(7); }
+          while (n-- > 0 && i < HUFF5) table[i++] = 0;
+        }
+      }
+      makeDecodeTables(table, 0, LD, NC5);
+      makeDecodeTables(table, NC5, DD, DC5);
+      makeDecodeTables(table, NC5 + DC5, LDD, LDC5);
+      makeDecodeTables(table, NC5 + DC5 + LDC5, RD, RC5);
+    }
+
+    function slotToLength(slot) {
+      let length = 2, lbits;
+      if (slot < 8) { lbits = 0; length += slot; }
+      else { lbits = (slot >> 2) - 1; length += (4 | (slot & 3)) << lbits; }
+      if (lbits > 0) { length += getbits() >> (16 - lbits); addbits(lbits); }
+      return length;
+    }
+
+    const out = new Uint8Array(unpSize);
+    let unpPtr = 0, lastLength = 0;
+    const oldDist = [0, 0, 0, 0];
+    function copyString(len, dist) {
+      let src = unpPtr - dist;
+      if (src < 0) throw err('RAR5: bad match distance.');
+      while (len-- > 0 && unpPtr < unpSize) { out[unpPtr++] = out[src++]; }
+    }
+
+    if (!readBlockHeader()) throw err('Solid RAR5 archives are not supported yet (this entry continues a previous one).', 'RAR_SOLID_TODO');
+    readTables();
+    let guard = 0;
+    while (unpPtr < unpSize) {
+      if (++guard > unpSize * 8 + 2000000) throw err('RAR5: no progress (corrupt?).');
+      while ((inAddr * 8 + inBit) >= blockEndBit) {
+        if (lastBlockInFile) return out;
+        if (readBlockHeader()) readTables();
+      }
+      const slot = decodeNumber(LD);
+      if (slot < 256) { out[unpPtr++] = slot; continue; }
+      if (slot >= 262) {
+        let length = slotToLength(slot - 262);
+        const distSlot = decodeNumber(DD);
+        let distance = 1, dbits;
+        if (distSlot < 4) { dbits = 0; distance += distSlot; }
+        else {
+          dbits = (distSlot >> 1) - 1;
+          distance += (2 | (distSlot & 1)) << dbits;
+          if (dbits > 0) {
+            if (dbits >= 4) {
+              if (dbits > 4) { distance += (getbits32() >>> (36 - dbits)) << 4; addbits(dbits - 4); }
+              distance += decodeNumber(LDD);
+            } else { distance += getbits() >> (16 - dbits); addbits(dbits); }
+          }
+        }
+        if (distance > 0x100) { length++; if (distance > 0x2000) { length++; if (distance > 0x40000) length++; } }
+        oldDist[3] = oldDist[2]; oldDist[2] = oldDist[1]; oldDist[1] = oldDist[0]; oldDist[0] = distance;
+        lastLength = length; copyString(length, distance); continue;
+      }
+      if (slot === 256) throw err('This RAR5 entry uses a filter — not supported yet.', 'RAR_FILTER_TODO');
+      if (slot === 257) { if (lastLength !== 0) copyString(lastLength, oldDist[0]); continue; }
+      const dn = slot - 258;
+      const distance = oldDist[dn];
+      for (let i = dn; i > 0; i--) oldDist[i] = oldDist[i - 1];
+      oldDist[0] = distance;
+      const length = slotToLength(decodeNumber(RD));
+      lastLength = length; copyString(length, distance);
+    }
+    return out;
+  }
+
+  // =====================================================================
   // RAR4 encryption: SHA-1 key derivation (UTF-16LE password + 8-byte salt,
   // 0x40000 rounds) and AES-128-CBC. Clean-room.
   // =====================================================================
@@ -617,7 +759,12 @@ const Rar = (() => {
         if ((!e.rar5 || e.hasCrc) && crc32(out) !== e.crc) throw err('RAR: CRC mismatch (damaged data).', 'CRC');
         return out;
       }
-      if (e.rar5) throw err('RAR5 compressed entries are not supported yet.', 'RAR_PACK_TODO');
+      if (e.rar5) {
+        const out = unpack50(data, e.size);
+        if (out.length !== e.size) throw err('RAR5: wrong decompressed size.');
+        if (e.hasCrc && crc32(out) !== e.crc) throw err('RAR5: CRC mismatch after decompression.', 'CRC');
+        return out;
+      }
       if (e.unpVer >= 29) {
         const out = unpack29(data, e.size);
         if (crc32(out) !== e.crc) throw err('RAR: CRC mismatch after decompression.', 'CRC');

@@ -138,6 +138,30 @@ async function testUnpack29Local() {
 
 // Optional: RAR4 encryption. jr-rar4-content-enc.rar (junrar) holds a 10-byte
 // file encrypted with password "test"; a wrong password must be rejected.
+// Optional: RAR5 decompression (v50). Uses jr-rar5-m3-128k.rar (307 KB, multi-block)
+// and any other local rar5 fixtures; filter/PPMd/encrypted entries may be skipped.
+async function testUnpack50Local() {
+  const dir = path.join(__dirname, '..', 'examples', '_dl');
+  if (!fs.existsSync(dir)) { console.log('Unpack50: (examples/_dl missing — skipped)'); return; }
+  let compressedPasses = 0;
+  for (const f of fs.readdirSync(dir).filter((x) => /\.rar$/i.test(x))) {
+    const buf = fs.readFileSync(path.join(dir, f));
+    if (Rar.sniff(buf.subarray(0, 8)) !== 'rar5') continue;
+    let arc;
+    try { arc = await Rar.open(makeRead(buf), buf.length); } catch (e) { continue; }
+    for (const e of arc.entries) {
+      if (e.dir || e.method === 0) continue;
+      let out;
+      try { out = await Rar.extract(arc, e, makeRead(buf)); }
+      catch (err) { ok(/TODO/.test(err.code || '') || err.code === 'NEED_PASSWORD', `${f}:${e.path} unexpected: ${err.message}`); continue; }
+      ok(!e.hasCrc || Rar.crc32(out) === e.crc, `${f}:${e.path} rar5 crc`);
+      if (e.hasCrc && Rar.crc32(out) === e.crc) compressedPasses++;
+    }
+  }
+  console.log(`Unpack50: ${compressedPasses} compressed RAR5 entries decoded & CRC-verified`);
+  ok(compressedPasses > 0, 'at least one v50-compressed entry decoded (need rar5 fixtures in examples/_dl)');
+}
+
 async function testRar4Crypt() {
   const p = path.join(__dirname, '..', 'examples', '_dl', 'jr-rar4-content-enc.rar');
   if (!fs.existsSync(p)) { console.log('RAR4 crypto: (fixture missing — skipped)'); return; }
@@ -165,6 +189,7 @@ async function main() {
   await testStoredRar4();
   await testRar5Examples();
   await testUnpack29Local();
+  await testUnpack50Local();
   await testRar4Crypt();
   console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);

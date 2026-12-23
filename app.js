@@ -1,7 +1,7 @@
 /* Zip-It — UI logic. All archive work happens in worker.js. */
 'use strict';
 
-const APP_VERSION = '0.10.0';
+const APP_VERSION = '0.11.0';
 const $ = (id) => document.getElementById(id);
 
 // ---------- Settings ----------

@@ -1,5 +1,10 @@
 # Changelog
 
+### 0.11.0 — 2026-12-23 — Decompress RAR5 archives
+- **Decompress RAR5 archives** (the modern RAR format, “v50” compression): a self-written LZ + Huffman decoder with slot-coded lengths and distances, validated against real multi-block archives — clean-room, no third-party libraries
+- Zip-It now reads both **RAR4 and RAR5**: listing, stored and compressed extraction (RAR4 also encrypted, with password recovery)
+- Still to come for RAR5: encrypted and solid archives, and entries using a VM filter or PPMd — each is reported with a clear message rather than failing silently
+
 ### 0.10.0 — 2026-12-23 — Open & recover encrypted RAR4 archives
 - **Open password-protected RAR4 archives** (AES-128, data-only encryption): enter the password and extract, for both compressed (v29) and stored entries. Uses a self-written RAR4 key derivation (SHA-1 over 262,144 rounds, password as UTF-16LE + salt) and AES-128-CBC — clean-room, no third-party libraries
 - **Password recovery now also works for RAR4** (dictionary & mask attacks), next to ZIP. For RAR it runs on the CPU for now (the WebGPU path stays ZIP / AES-256 only)
