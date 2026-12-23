@@ -105,6 +105,37 @@ async function testRar5Examples() {
   }
 }
 
+// Optional: decompress real RAR4/v29 archives if the locally downloaded
+// fixtures are present (examples/_dl, gitignored). Validates against the stored
+// FILE_CRC. Filter/PPMd entries are allowed to be skipped (not yet implemented).
+async function testUnpack29Local() {
+  const dir = path.join(__dirname, '..', 'examples', '_dl');
+  if (!fs.existsSync(dir)) { console.log('Unpack29: (examples/_dl missing — skipped)'); return; }
+  const files = fs.readdirSync(dir).filter((f) => /\.rar$/i.test(f));
+  let compressedPasses = 0;
+  for (const f of files) {
+    const buf = fs.readFileSync(path.join(dir, f));
+    if (Rar.sniff(buf.subarray(0, 8)) !== 'rar4') continue;
+    let arc;
+    try { arc = await Rar.open(makeRead(buf), buf.length); } catch (e) { continue; }
+    for (const e of arc.entries) {
+      if (e.dir) continue;
+      let out;
+      try { out = await Rar.extract(arc, e, makeRead(buf)); }
+      catch (err) {
+        // Only genuine not-yet-implemented features may be skipped.
+        ok(/TODO/.test(err.code || ''), `${f}:${e.path} unexpected error: ${err.message}`);
+        continue;
+      }
+      ok(out.length === e.size, `${f}:${e.path} size`);
+      ok(Rar.crc32(out) === e.crc, `${f}:${e.path} crc`);
+      if (e.method !== 0x30 && Rar.crc32(out) === e.crc) compressedPasses++;
+    }
+  }
+  console.log(`Unpack29: ${compressedPasses} compressed entries decoded & CRC-verified`);
+  ok(compressedPasses > 0, 'at least one v29-compressed entry decoded (need fixtures in examples/_dl)');
+}
+
 async function main() {
   // Ensure fixtures exist.
   if (!fs.existsSync(path.join(FIX, 'stored-rar4.rar'))) {
@@ -112,6 +143,7 @@ async function main() {
   }
   await testStoredRar4();
   await testRar5Examples();
+  await testUnpack29Local();
   console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);
 }

@@ -289,9 +289,185 @@ const Rar = (() => {
     return openRar4(read, size);
   }
 
+  // =====================================================================
+  // RAR 2.9 / 3.x decompressor (Unpack29): LZ + multi-table Huffman.
+  // Clean-room from the documented algorithm. PPMd and VM filters are not
+  // implemented yet and throw a clear, catchable error (rare for plain text).
+  // Single-shot: decodes the whole entry into a window, no streaming, so it
+  // assumes the unpacked size fits the 4 MB window (true for typical files).
+  // =====================================================================
+  const U29_LDECODE = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224];
+  const U29_LBITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5];
+  const U29_DDECODE = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 327680, 393216, 458752, 524288, 589824, 655360, 720896, 786432, 851968, 917504, 983040, 1048576, 1310720, 1572864, 1835008, 2097152, 2359296, 2621440, 2883584, 3145728, 3407872, 3670016, 3932160];
+  const U29_DBITS = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18];
+  const U29_SDDECODE = [0, 4, 8, 16, 32, 64, 128, 192];
+  const U29_SDBITS = [2, 2, 3, 4, 5, 6, 6, 6];
+  const NC = 299, DC = 60, LDC = 17, RC = 28, BC = 20, HUFF = NC + DC + LDC + RC;
+  const WINSIZE = 0x400000, WINMASK = WINSIZE - 1, LOW_DIST_REP = 16;
+
+  function newDec() { return { DecodeLen: new Int32Array(16), DecodePos: new Int32Array(16), DecodeNum: null, MaxNum: 0 }; }
+
+  function makeDecodeTables(lenTab, offset, dec, size) {
+    const lenCount = new Int32Array(16);
+    for (let i = 0; i < size; i++) lenCount[lenTab[offset + i] & 0x0f]++;
+    lenCount[0] = 0;
+    dec.DecodeNum = new Int32Array(size);
+    dec.MaxNum = size;
+    const tmpPos = new Int32Array(16);
+    dec.DecodePos[0] = 0; dec.DecodeLen[0] = 0;
+    // Left-aligned cumulative code limits: UpperLimit_i = 2*UpperLimit_{i-1} + count_i,
+    // DecodeLen[i] = UpperLimit_i << (16-i). (Matches unrar's MakeDecodeTables.)
+    let upperLimit = 0;
+    for (let i = 1; i < 16; i++) {
+      upperLimit += lenCount[i];
+      dec.DecodeLen[i] = upperLimit * Math.pow(2, 16 - i);
+      upperLimit *= 2;
+      dec.DecodePos[i] = dec.DecodePos[i - 1] + lenCount[i - 1];
+      tmpPos[i] = dec.DecodePos[i];
+    }
+    for (let i = 0; i < size; i++) { const l = lenTab[offset + i] & 0x0f; if (l) dec.DecodeNum[tmpPos[l]++] = i; }
+  }
+
+  function unpack29(packed, unpSize) {
+    if (unpSize > WINSIZE) throw err('RAR: file too large for the current decompressor (> 4 MB).', 'RAR_PACK_TODO');
+    const data = new Uint8Array(packed.length + 8);
+    data.set(packed);
+    let inAddr = 0, inBit = 0;
+    function getbits() {
+      const bf = (data[inAddr] << 16) | (data[inAddr + 1] << 8) | data[inAddr + 2];
+      return (bf >>> (8 - inBit)) & 0xffff;
+    }
+    function addbits(n) { inBit += n; inAddr += inBit >> 3; inBit &= 7; }
+
+    const LD = newDec(), DD = newDec(), LDD = newDec(), RD = newDec(), BD = newDec();
+    const unpOldTable = new Uint8Array(HUFF);
+    let tablesRead = false, prevLowDist = 0, lowDistRepCount = 0;
+
+    function decodeNumber(dec) {
+      const bf = getbits() & 0xfffe;
+      let L = 1;
+      while (L < 15 && bf >= dec.DecodeLen[L]) L++;
+      addbits(L);
+      let pos = dec.DecodePos[L] + (((bf - dec.DecodeLen[L - 1]) >>> (16 - L)));
+      if (pos >= dec.MaxNum) pos = 0;
+      return dec.DecodeNum[pos];
+    }
+
+    function readTables() {
+      addbits((8 - inBit) & 7); // align to byte boundary
+      const bf = getbits();
+      if (bf & 0x8000) throw err('This RAR uses PPMd compression — not supported yet.', 'RAR_PPMD_TODO');
+      prevLowDist = 0; lowDistRepCount = 0;
+      if (!(bf & 0x4000)) unpOldTable.fill(0);
+      addbits(2);
+      const bitLength = new Uint8Array(BC);
+      for (let i = 0; i < BC;) {
+        const len = getbits() >> 12; addbits(4);
+        if (len === 15) {
+          let zc = getbits() >> 12; addbits(4);
+          if (zc === 0) { bitLength[i++] = 15; }
+          else { zc += 2; while (zc-- > 0 && i < BC) bitLength[i++] = 0; }
+        } else bitLength[i++] = len;
+      }
+      makeDecodeTables(bitLength, 0, BD, BC);
+      const table = new Uint8Array(HUFF);
+      for (let i = 0; i < HUFF;) {
+        const num = decodeNumber(BD);
+        if (num < 16) { table[i] = (num + unpOldTable[i]) & 0x0f; i++; }
+        else if (num < 18) {
+          let n;
+          if (num === 16) { n = (getbits() >> 13) + 3; addbits(3); } else { n = (getbits() >> 9) + 11; addbits(7); }
+          if (i === 0) throw err('RAR: invalid compression table.');
+          while (n-- > 0 && i < HUFF) { table[i] = table[i - 1]; i++; }
+        } else {
+          let n;
+          if (num === 18) { n = (getbits() >> 13) + 3; addbits(3); } else { n = (getbits() >> 9) + 11; addbits(7); }
+          while (n-- > 0 && i < HUFF) table[i++] = 0;
+        }
+      }
+      tablesRead = true;
+      makeDecodeTables(table, 0, LD, NC);
+      makeDecodeTables(table, NC, DD, DC);
+      makeDecodeTables(table, NC + DC, LDD, LDC);
+      makeDecodeTables(table, NC + DC + LDC, RD, RC);
+      unpOldTable.set(table);
+    }
+
+    function readEndOfBlock() {
+      const bf = getbits();
+      let newTable, newFile = false;
+      if (bf & 0x8000) { newTable = true; addbits(1); }
+      else { newFile = true; newTable = (bf & 0x4000) !== 0; addbits(2); }
+      tablesRead = !newTable;
+      if (newFile) return false;
+      if (newTable) readTables();
+      return true;
+    }
+
+    const win = new Uint8Array(WINSIZE);
+    let unpPtr = 0, lastLength = 0;
+    const oldDist = [0, 0, 0, 0];
+    function insertOldDist(d) { oldDist[3] = oldDist[2]; oldDist[2] = oldDist[1]; oldDist[1] = oldDist[0]; oldDist[0] = d; }
+    function copyString(len, dist) {
+      let src = (unpPtr - dist) & WINMASK;
+      while (len-- > 0) { win[unpPtr] = win[src]; src = (src + 1) & WINMASK; unpPtr = (unpPtr + 1) & WINMASK; }
+    }
+
+    readTables();
+    let guard = 0;
+    while (unpPtr < unpSize) {
+      if (++guard > unpSize * 8 + 1000000) throw err('RAR: decompression made no progress (corrupt?).');
+      const number = decodeNumber(LD);
+      if (number < 256) { win[unpPtr] = number & 0xff; unpPtr = (unpPtr + 1) & WINMASK; continue; }
+      if (number >= 271) {
+        const li = number - 271;
+        let length = U29_LDECODE[li] + 3;
+        const lb = U29_LBITS[li];
+        if (lb > 0) { length += getbits() >> (16 - lb); addbits(lb); }
+        const dn = decodeNumber(DD);
+        let distance = U29_DDECODE[dn] + 1;
+        const db = U29_DBITS[dn];
+        if (db > 0) {
+          if (dn > 9) {
+            if (db > 4) { distance += (getbits() >> (20 - db)) << 4; addbits(db - 4); }
+            if (lowDistRepCount > 0) { lowDistRepCount--; distance += prevLowDist; }
+            else {
+              const low = decodeNumber(LDD);
+              if (low === 16) { lowDistRepCount = LOW_DIST_REP - 1; distance += prevLowDist; }
+              else { distance += low; prevLowDist = low; }
+            }
+          } else { distance += getbits() >> (16 - db); addbits(db); }
+        }
+        if (distance >= 0x2000) { length++; if (distance >= 0x40000) length++; }
+        insertOldDist(distance); lastLength = length; copyString(length, distance); continue;
+      }
+      if (number === 256) { if (!readEndOfBlock()) break; continue; }
+      if (number === 257) throw err('This RAR uses a VM filter — not supported yet.', 'RAR_FILTER_TODO');
+      if (number === 258) { if (lastLength !== 0) copyString(lastLength, oldDist[0]); continue; }
+      if (number < 263) {
+        const dnum = number - 259;
+        const distance = oldDist[dnum];
+        for (let i = dnum; i > 0; i--) oldDist[i] = oldDist[i - 1];
+        oldDist[0] = distance;
+        const ln = decodeNumber(RD);
+        let length = U29_LDECODE[ln] + 2;
+        const lb = U29_LBITS[ln];
+        if (lb > 0) { length += getbits() >> (16 - lb); addbits(lb); }
+        lastLength = length; copyString(length, distance); continue;
+      }
+      const si = number - 263;
+      let distance = U29_SDDECODE[si] + 1;
+      const sb = U29_SDBITS[si];
+      if (sb > 0) { distance += getbits() >> (16 - sb); addbits(sb); }
+      insertOldDist(distance); lastLength = 2; copyString(2, distance);
+    }
+    return win.slice(0, unpSize);
+  }
+
   // ---------- extraction ----------
   async function extract(arc, e, read, password) {
     if (e.dir) return new Uint8Array(0);
+    if (!e.rar5 && (e.flags & 0x03)) throw err('This file is split across multiple RAR volumes — not supported yet.', 'RAR_SPLIT_TODO');
     if (e.encrypted) throw err('This RAR entry is password-protected — encryption is not supported yet.', 'RAR_ENC_TODO');
     const stored = e.rar5 ? e.method === 0 : e.method === 0x30;
     const data = await read(e.offset, e.csize);
@@ -301,7 +477,13 @@ const Rar = (() => {
       if ((!e.rar5 || e.hasCrc) && crc32(out) !== e.crc) throw err('RAR: CRC mismatch (damaged data).', 'CRC');
       return out;
     }
-    throw err('This RAR entry is compressed — the decompressor is not implemented yet.', 'RAR_PACK_TODO');
+    if (e.rar5) throw err('RAR5 compressed entries are not supported yet.', 'RAR_PACK_TODO');
+    if (e.unpVer >= 29) {
+      const out = unpack29(data.subarray(0, e.csize), e.size);
+      if (crc32(out) !== e.crc) throw err('RAR: CRC mismatch after decompression.', 'CRC');
+      return out;
+    }
+    throw err('Older RAR compression (v' + e.unpVer + ') is not supported yet.', 'RAR_PACK_TODO');
   }
 
   return { sniff, open, extract, crc32, _decodeNameRar4: decodeNameRar4 };
