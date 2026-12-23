@@ -1,7 +1,7 @@
 /* Zip-It — UI logic. All archive work happens in worker.js. */
 'use strict';
 
-const APP_VERSION = '0.13.0';
+const APP_VERSION = '0.14.0';
 const $ = (id) => document.getElementById(id);
 
 // ---------- Settings ----------
@@ -874,6 +874,8 @@ unpackInput.addEventListener('change', () => {
 });
 $('unpackPwShowBtn').addEventListener('click', () => togglePwVisibility(unpackPw, $('unpackPwShowBtn')));
 unpackPw.addEventListener('input', () => unpackPw.classList.remove('error'));
+$('headerUnlockBtn').addEventListener('click', () => { if (arc && arc.file) openArchive(arc.file, unpackPw.value); });
+unpackPw.addEventListener('keydown', (e) => { if (e.key === 'Enter' && headerLocked && arc && arc.file) { e.preventDefault(); openArchive(arc.file, unpackPw.value); } });
 $('closeArchiveBtn').addEventListener('click', closeArchive);
 if (window.showDirectoryPicker) $('extractFolderBtn').hidden = false;
 
@@ -885,6 +887,7 @@ function setStatus(msg, isError) {
 
 function closeArchive() {
   arc = null;
+  headerLocked = false;
   selected.clear();
   stopRecoverWorker();
   $('recoverModal').classList.remove('open');
@@ -897,24 +900,58 @@ function closeArchive() {
   if (worker) callWorker({ cmd: 'close' }).catch(() => {});
 }
 
-async function openArchive(file) {
+let headerLocked = false; // RAR5 -hp: the whole file list is encrypted; needs a password just to open
+
+async function openArchive(file, password) {
   if (unpackBusy) return;
-  closeArchive();
+  const unlocking = headerLocked && arc && arc.file === file;
+  if (!unlocking) closeArchive();
   setMode('unpack');
   setStatus(`Reading ${file.name}…`);
   try {
-    const res = await callWorker({ cmd: 'open', file });
-    arc = { file, info: res.info, loaded: true };
+    const res = await callWorker({ cmd: 'open', file, password: password || '' });
+    arc = { file, info: res.info, loaded: true, password: password || '' };
+    headerLocked = false;
     renderArchive();
     setStatus('');
   } catch (err) {
+    if (err.code === 'NEED_PASSWORD') { showHeaderLocked(file); return; }
+    if (err.code === 'WRONG_PASSWORD' && unlocking) {
+      unpackPw.classList.add('error'); unpackPw.focus();
+      setStatus('Wrong password — try again.', true);
+      return;
+    }
     setStatus(err.code === 'CANCELLED' ? '' : err.message, true);
   }
 }
 
+// RAR5 header encryption (-hp): the file list can't be read without the password.
+// Show just the password prompt (and the recover option) until it's unlocked.
+function showHeaderLocked(file) {
+  arc = { file, info: { format: 'RAR5', entries: [], headerEncrypted: true }, loaded: false, password: '' };
+  headerLocked = true;
+  $('arcName').textContent = file.name;
+  $('arcMeta').textContent = 'RAR5 · 🔒 encrypted file list · ' + formatSize(file.size);
+  $('encVerdict').hidden = true;
+  $('lockHint').textContent = '🔒 This archive’s file list is encrypted. Enter the password to open it.';
+  $('unpackPw').value = '';
+  $('unpackPw').classList.remove('error');
+  $('unpackPwWrap').hidden = false;
+  $('headerUnlockBtn').hidden = false;
+  $('recoverLink').hidden = false;
+  $('subfolderRow').hidden = true;
+  $('unpackBtnRow').hidden = true;
+  $('convertBtn').hidden = true;
+  $('selectHead').hidden = true;
+  $('unpackList').innerHTML = '';
+  $('archiveCard').hidden = false;
+  setStatus('');
+  unpackPw.focus();
+}
+
 async function ensureOpen() {
   if (arc.loaded) return;
-  await callWorker({ cmd: 'open', file: arc.file });
+  await callWorker({ cmd: 'open', file: arc.file, password: arc.password || '' });
   arc.loaded = true;
 }
 
@@ -970,6 +1007,10 @@ function renderArchive() {
   $('arcName').textContent = arc.file.name;
   $('arcMeta').textContent = [arc.info.format, plural(files.length, 'file'), formatSize(arc.file.size) + ' → ' + formatSize(total)].join(' · ');
   $('unpackPwWrap').hidden = !encrypted;
+  $('headerUnlockBtn').hidden = true;
+  $('lockHint').textContent = '🔒 This archive is password-protected.';
+  $('unpackBtnRow').hidden = false;
+  $('convertBtn').hidden = false;
   showEncVerdict(files);
   $('recoverLink').hidden = !(encrypted && (arc.info.format === 'ZIP' || arc.info.format === 'RAR' || arc.info.format === 'RAR5'));
   $('downloadAllBtn').disabled = files.length === 0;

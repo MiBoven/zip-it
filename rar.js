@@ -129,7 +129,7 @@ const Rar = (() => {
   // Block common header (7 bytes): HEAD_CRC(2) HEAD_TYPE(1) HEAD_FLAGS(2) HEAD_SIZE(2).
   const T_MAIN = 0x73, T_FILE = 0x74, T_END = 0x7b, T_SUB = 0x7a, T_COMMENT = 0x75;
 
-  async function openRar4(read, size) {
+  async function openRar4(read, size, password) {
     const entries = [];
     let pos = 7; // after MARK_HEAD
     let guard = 0;
@@ -141,6 +141,9 @@ const Rar = (() => {
       const flags = r16(base, 3);
       const headSize = r16(base, 5);
       if (headSize < 7) throw err('RAR4: invalid header size.');
+      // MHD_PASSWORD (0x0080) on the main header = the whole block list is
+      // encrypted (-hp). We cannot read file names without the password.
+      if (type === T_MAIN && (flags & 0x0080)) throw err('This RAR4 archive has an encrypted file list (header encryption) — not supported yet.', 'RAR_HENC_TODO');
       // ADD_SIZE (packed data that follows the header) when LONG_BLOCK flag is set.
       let addSize = 0;
       if (flags & 0x8000) {
@@ -199,19 +202,45 @@ const Rar = (() => {
   // HeaderSize counts from HeaderType up to and including the extra area.
   const R5_MAIN = 1, R5_FILE = 2, R5_SERVICE = 3, R5_ENCRYPTION = 4, R5_END = 5;
 
-  async function openRar5(read, size) {
+  async function openRar5(read, size, password) {
     const entries = [];
     let pos = 8; // after the 8-byte RAR5 signature
     let guard = 0;
-    while (pos + 5 <= size) {
+    let crypt = null;            // { key } once header encryption is active (-hp)
+    let headerEncrypted = false;
+    while (pos < size) {
       if (++guard > 1000000) throw err('RAR5: too many blocks (corrupt?).');
-      const lead = await read(pos, 15);          // CRC(4) + up to 11 vint bytes
-      if (lead.length < 5) break;
-      const hs = readVint(lead, 4);
-      const headerSize = hs.value;
-      const vlen = hs.next - 4;
-      const bodyStart = pos + 4 + vlen;
-      const body = await read(bodyStart, headerSize);
+      let body, headerSize, vlen, dataArea;
+      if (crypt) {
+        // Header-encrypted block: a 16-byte IV (plaintext) followed by the block
+        // (CRC + size + body) as AES-256-CBC, padded up to a 16-byte boundary.
+        // Decrypt one block first to learn the size, then decrypt the whole header.
+        if (pos + 32 > size) break;
+        const iv = await read(pos, 16);
+        let cipher = await read(pos + 16, Math.min(16, size - (pos + 16)));
+        if (cipher.length < 16) break;
+        let plain = aesCbcDecrypt(cipher, crypt.key, iv);
+        const hs = readVint(plain, 4);
+        headerSize = hs.value; vlen = hs.next - 4;
+        const rawHeaderSize = 4 + vlen + headerSize;
+        const cipherLen = (rawHeaderSize + 15) & ~15;
+        if (cipherLen > cipher.length) {
+          cipher = await read(pos + 16, cipherLen);
+          if (cipher.length < cipherLen) break;
+          plain = aesCbcDecrypt(cipher, crypt.key, iv);
+        }
+        body = plain.subarray(4 + vlen, 4 + vlen + headerSize);
+        dataArea = pos + 16 + cipherLen;   // data begins after the padded header
+      } else {
+        if (pos + 5 > size) break;
+        const lead = await read(pos, 15);          // CRC(4) + up to 11 vint bytes
+        if (lead.length < 5) break;
+        const hs = readVint(lead, 4);
+        headerSize = hs.value; vlen = hs.next - 4;
+        const headerBodyStart = pos + 4 + vlen;
+        body = await read(headerBodyStart, headerSize);
+        dataArea = headerBodyStart + headerSize;
+      }
       let o = 0;
       const ht = readVint(body, o); o = ht.next;
       const hf = readVint(body, o); o = hf.next;
@@ -219,19 +248,36 @@ const Rar = (() => {
       if (hf.value & 0x0001) { const r = readVint(body, o); extraSize = r.value; o = r.next; }
       if (hf.value & 0x0002) { const r = readVint(body, o); dataSize = r.value; o = r.next; }
       const type = ht.value;
-      const dataStart = bodyStart + headerSize;
+      if (type === R5_ENCRYPTION) {
+        // Archive header-encryption record (-hp): same KDF as file encryption.
+        const cv = readVint(body, o); o = cv.next;              // crypt version (0)
+        const ef = readVint(body, o); o = ef.next; const cflags = ef.value;
+        const lg2 = body[o]; o += 1;                            // log2(KDF rounds)
+        const salt = body.subarray(o, o + 16); o += 16;
+        let pswCheck = null;
+        if (cflags & 0x0001) { pswCheck = body.subarray(o, o + 8); o += 8; }
+        headerEncrypted = true;
+        if (password == null || password === '') throw err('This archive is password-protected. Please enter the password.', 'NEED_PASSWORD');
+        const d = rar5DeriveKeys(password, salt, lg2);
+        if (pswCheck) { for (let i = 0; i < 8; i++) if (d.pswCheck[i] !== pswCheck[i]) throw err('Wrong password.', 'WRONG_PASSWORD'); }
+        crypt = { key: d.key };
+        const nextPos = dataArea + dataSize;
+        if (nextPos <= pos) break;
+        pos = nextPos;
+        continue;
+      }
       if (type === R5_END) break;
       if (type === R5_FILE || type === R5_SERVICE) {
         const e = parseRar5File(body, o, extraSize, headerSize);
-        e.offset = dataStart;
+        e.offset = dataArea;
         e.csize = dataSize;
         if (type === R5_FILE) entries.push(e);
       }
-      const nextPos = dataStart + dataSize;
+      const nextPos = dataArea + dataSize;
       if (nextPos <= pos) break; // no forward progress → stop
       pos = nextPos;
     }
-    return { format: 'RAR', version: 5, entries };
+    return { format: 'RAR', version: 5, entries, headerEncrypted };
   }
 
   function parseRar5File(body, o, extraSize, headerSize) {
@@ -282,12 +328,12 @@ const Rar = (() => {
   }
 
   // ---------- public open ----------
-  async function open(read, size) {
+  async function open(read, size, password) {
     const head = await read(0, 8);
     const kind = sniff(head);
-    if (kind === 'rar5') return openRar5(read, size);
+    if (kind === 'rar5') return openRar5(read, size, password);
     if (kind !== 'rar4') throw err('Not a RAR archive.');
-    return openRar4(read, size);
+    return openRar4(read, size, password);
   }
 
   // =====================================================================
@@ -956,7 +1002,43 @@ const Rar = (() => {
     };
   }
 
-  return { sniff, open, extract, makeVerifier, rar4DeriveKeyIV, crc32, _decodeNameRar4: decodeNameRar4 };
+  // Read the RAR5 archive header-encryption record (-hp) without a password.
+  // Returns { salt, kdfCount, check } for building a password verifier, or null
+  // when the archive is not header-encrypted.
+  async function headerCryptInfo(read, size) {
+    const head = await read(0, 8);
+    if (sniff(head) !== 'rar5') return null;
+    const lead = await read(8, 15);
+    if (lead.length < 5) return null;
+    const hs = readVint(lead, 4); const headerSize = hs.value; const vlen = hs.next - 4;
+    const body = await read(8 + 4 + vlen, headerSize);
+    let o = 0;
+    const ht = readVint(body, o); o = ht.next;
+    const hf = readVint(body, o); o = hf.next;
+    if (ht.value !== R5_ENCRYPTION) return null;
+    if (hf.value & 0x0001) { const r = readVint(body, o); o = r.next; }
+    if (hf.value & 0x0002) { const r = readVint(body, o); o = r.next; }
+    const cv = readVint(body, o); o = cv.next;              // crypt version
+    const ef = readVint(body, o); o = ef.next; const cflags = ef.value;
+    const lg2 = body[o]; o += 1;
+    const salt = body.subarray(o, o + 16); o += 16;
+    let check = null;
+    if (cflags & 0x0001) { check = body.subarray(o, o + 8); o += 8; }
+    return { salt, kdfCount: lg2, check };
+  }
+
+  // A password verifier for a header-encrypted RAR5, from headerCryptInfo().
+  // Content-independent and fast (PBKDF2 only), like the RAR5 file verifier.
+  function headerVerifier(info) {
+    if (!info || !info.check) throw err('This archive has no password-check field to recover against.', 'RAR5_TODO');
+    const { salt, kdfCount, check } = info;
+    return function verify(pwStr) {
+      try { const { pswCheck } = rar5DeriveKeys(pwStr, salt, kdfCount); for (let i = 0; i < 8; i++) if (pswCheck[i] !== check[i]) return false; return true; }
+      catch (_) { return false; }
+    };
+  }
+
+  return { sniff, open, extract, makeVerifier, headerCryptInfo, headerVerifier, rar4DeriveKeyIV, crc32, _decodeNameRar4: decodeNameRar4 };
 })();
 
 if (typeof self !== 'undefined') self.Rar = Rar;

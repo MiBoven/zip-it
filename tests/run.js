@@ -201,6 +201,30 @@ async function testRar5Crypt() {
   ok(verify('password') === true && verify('nope') === false, 'RAR5 verifier (password-check field)');
 }
 
+// Optional: RAR5 header encryption (-hp). rf-rar5-hpsw.rar (rarfile) hides its
+// whole file list behind password "password"; stest1 is compressed, stest2 stored.
+async function testRar5HeaderCrypt() {
+  const p = path.join(__dirname, '..', 'examples', '_dl', 'rf-rar5-hpsw.rar');
+  if (!fs.existsSync(p)) { console.log('RAR5 header crypto: (fixture missing — skipped)'); return; }
+  console.log('RAR5 header crypto: unlock + list + extract');
+  const buf = fs.readFileSync(p);
+  let needPw = false, wrongPw = false;
+  try { await Rar.open(makeRead(buf), buf.length); } catch (e) { needPw = e.code === 'NEED_PASSWORD'; }
+  try { await Rar.open(makeRead(buf), buf.length, 'nope'); } catch (e) { wrongPw = e.code === 'WRONG_PASSWORD'; }
+  ok(needPw, 'listing without a password is refused (NEED_PASSWORD)');
+  ok(wrongPw, 'listing with a wrong password is refused (WRONG_PASSWORD)');
+  const arc = await Rar.open(makeRead(buf), buf.length, 'password');
+  ok(arc.headerEncrypted === true, 'header encryption flagged');
+  ok(arc.entries.length === 2, 'file list decrypted (2 entries)');
+  for (const e of arc.entries) {
+    const out = await Rar.extract(arc, e, makeRead(buf), 'password');
+    ok(out.length === e.size && Rar.crc32(out) === e.crc, `${e.path} extracts with matching CRC`);
+  }
+  const hc = await Rar.headerCryptInfo(makeRead(buf), buf.length);
+  const verify = Rar.headerVerifier(hc);
+  ok(verify('password') === true && verify('nope') === false, 'header-crypt recovery verifier');
+}
+
 async function main() {
   // Ensure fixtures exist.
   if (!fs.existsSync(path.join(FIX, 'stored-rar4.rar'))) {
@@ -212,6 +236,7 @@ async function main() {
   await testUnpack50Local();
   await testRar4Crypt();
   await testRar5Crypt();
+  await testRar5HeaderCrypt();
   console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);
 }

@@ -1264,15 +1264,15 @@ function gzipOriginalName(head) {
   return end > p ? decodeName(head.subarray(p, end), false) : null;
 }
 
-async function openArchive(file) {
+async function openArchive(file, password) {
   const read = blobReader(file);
   const head = await read(0, 1024);
   const fmt = detectFormat(head, file.name);
   if (!fmt) throw fail('Unknown archive format. Supported: ZIP, TAR, TAR.GZ / TGZ, GZ, XZ / TAR.XZ, LZMA.');
   if (fmt === 'rar') {
     if (typeof Rar === 'undefined') throw fail('RAR support failed to load.');
-    const info = await Rar.open(read, file.size);
-    return { format: info.version === 5 ? 'RAR5' : 'RAR', kind: 'rar', read, entries: info.entries };
+    const info = await Rar.open(read, file.size, password);
+    return { format: info.version === 5 ? 'RAR5' : 'RAR', kind: 'rar', read, entries: info.entries, headerEncrypted: !!info.headerEncrypted, password: password || '' };
   }
   if (['7z', 'bzip2'].includes(fmt)) throw fail(`${fmt.toUpperCase()} archives are not supported yet. Supported: ZIP, TAR, TAR.GZ / TGZ, GZ, XZ / TAR.XZ, LZMA.`);
   if (fmt === 'zip') return { format: 'ZIP', kind: 'zip', read, entries: await openZip(read, file.size) };
@@ -1441,7 +1441,7 @@ async function aesParams(file) {
 }
 // Full CPU confirmation of a single candidate (HMAC), to confirm a GPU verifier hit.
 async function verifyOne(file, password) {
-  const arc = await openArchive(file);
+  const arc = await openArchive(file, password);
   const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
   if (!enc.length) return false;
   enc.sort((a, b) => (a.csize || 0) - (b.csize || 0));
@@ -1456,25 +1456,40 @@ function wakeRecover() { if (resumeWaiter) { const r = resumeWaiter; resumeWaite
 
 async function recover(file, spec, post) {
   cancelRecover = false; pausedRecover = false; resumeWaiter = null;
-  const arc = await openArchive(file);
-  let verify;
-  if (arc.kind === 'zip') {
-    const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
-    if (!enc.length) throw fail('This archive is not password-protected.');
-    if (enc.some((e) => e.flags & 0x40)) throw fail('Strong (PKWARE) encryption is not supported.');
-    enc.sort((a, b) => (a.csize || 0) - (b.csize || 0));
-    const v = await makeVerifier(arc, enc[0]);
-    verify = (pw) => v(te.encode(pw));
-  } else if (arc.kind === 'rar') {
-    const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
-    if (!enc.length) throw fail('This archive is not password-protected.');
-    const usable = enc.filter((e) => e.rar5 ? (e.enc && e.enc.check) : (e.size > 0 && !(e.flags & 0x03) && (e.method === 0x30 || e.unpVer >= 29)));
-    if (!usable.length) throw fail('This RAR has no entry that passwords can be checked against yet (only empty, split, or filter/PPMd files).');
-    usable.sort((a, b) => (a.csize || 0) - (b.csize || 0));
-    const v = await Rar.makeVerifier(usable[0], arc.read);
-    verify = (pw) => v(pw);
-  } else {
-    throw fail('Password recovery works only for ZIP and RAR archives.');
+  let arc, verify;
+  try {
+    arc = await openArchive(file);
+  } catch (e) {
+    // Header-encrypted RAR5 (-hp): the file list is locked, but the archive's
+    // crypt header carries a password-check we can recover against directly.
+    if (e.code === 'NEED_PASSWORD' && typeof Rar !== 'undefined') {
+      const read = blobReader(file);
+      const hc = await Rar.headerCryptInfo(read, file.size);
+      if (hc && hc.check) {
+        const v = Rar.headerVerifier(hc);
+        verify = (pw) => v(pw);
+      } else { throw e; }
+    } else { throw e; }
+  }
+  if (!verify) {
+    if (arc.kind === 'zip') {
+      const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
+      if (!enc.length) throw fail('This archive is not password-protected.');
+      if (enc.some((e) => e.flags & 0x40)) throw fail('Strong (PKWARE) encryption is not supported.');
+      enc.sort((a, b) => (a.csize || 0) - (b.csize || 0));
+      const v = await makeVerifier(arc, enc[0]);
+      verify = (pw) => v(te.encode(pw));
+    } else if (arc.kind === 'rar') {
+      const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
+      if (!enc.length) throw fail('This archive is not password-protected.');
+      const usable = enc.filter((e) => e.rar5 ? (e.enc && e.enc.check) : (e.size > 0 && !(e.flags & 0x03) && (e.method === 0x30 || e.unpVer >= 29)));
+      if (!usable.length) throw fail('This RAR has no entry that passwords can be checked against yet (only empty, split, or filter/PPMd files).');
+      usable.sort((a, b) => (a.csize || 0) - (b.csize || 0));
+      const v = await Rar.makeVerifier(usable[0], arc.read);
+      verify = (pw) => v(pw);
+    } else {
+      throw fail('Password recovery works only for ZIP and RAR archives.');
+    }
   }
 
   const skip = Math.max(0, spec.skip || 0);
@@ -1521,7 +1536,7 @@ async function recover(file, spec, post) {
 // Convert / re-save: unpack everything in memory, then re-pack with new options
 // =====================================================================
 async function convert(file, opts, srcPassword, post) {
-  const arc = await openArchive(file);
+  const arc = await openArchive(file, srcPassword);
   const all = arc.entries.filter((e) => !e.path.startsWith('__MACOSX/'));
   const files = all.filter((e) => !e.dir);
   if (opts.format === 'gz' && files.length !== 1) {
@@ -1545,7 +1560,7 @@ async function convert(file, opts, srcPassword, post) {
 
 // Verify a freshly made archive by extracting every entry (CRC/HMAC are checked inside).
 async function verifyArchive(file, password, post) {
-  const arc = await openArchive(file);
+  const arc = await openArchive(file, password);
   const files = arc.entries.filter((e) => !e.dir && !e.path.startsWith('__MACOSX/'));
   const total = files.reduce((s, e) => s + (e.size || 0), 0) || 1;
   let done = 0, n = 0;
@@ -1574,11 +1589,12 @@ if (typeof self !== 'undefined' && typeof importScripts === 'function') {
         post({ type: 'done', blob });
       } else if (m.cmd === 'open') {
         current = null;
-        current = await openArchive(m.file);
+        current = await openArchive(m.file, m.password);
         post({
           type: 'done',
           info: {
             format: current.format,
+            headerEncrypted: !!current.headerEncrypted,
             entries: current.entries.map((e, i) => ({ index: i, path: e.path, dir: e.dir, size: e.size, encrypted: !!e.encrypted, aes: !!e.aes }))
           }
         });

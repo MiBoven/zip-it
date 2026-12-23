@@ -1,5 +1,11 @@
 # Changelog
 
+### 0.14.0 — 2026-12-23 — Open & recover header-encrypted RAR5 archives
+- **Open RAR5 archives whose whole file list is encrypted** (`-hp`): until now these showed “0 files” and gave no way in, because even the names are AES-256 encrypted. Zip-It now detects the archive encryption header, asks for the password, decrypts each block header, and lists and extracts normally — clean-room, reusing the RAR5 key derivation
+- **Password recovery works on them too**, even though nothing can be listed yet: candidates are checked against the archive's built-in password-check value (fast and content-independent)
+- RAR4 archives with encrypted headers are now reported with a clear message instead of appearing empty
+- Still to come: header-encrypted **RAR4** extraction, solid RAR5, and the rarer ARM/audio filters and PPMd
+
 ### 0.13.0 — 2026-12-23 — Open & recover encrypted RAR5 archives
 - **Open password-protected RAR5 archives** (AES-256): a self-written key derivation (PBKDF2-HMAC-SHA256, with a from-scratch SHA-256) and AES-256-CBC — clean-room. Works for stored and compressed entries, including delta/x86 filtered ones
 - **Password recovery for RAR5** too: it uses the archive's built-in password-check value, so candidates are tested without decrypting any file data (fast and content-independent)
