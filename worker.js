@@ -1439,6 +1439,22 @@ async function aesParams(file) {
   const data = await arc.read(dataOff, 18);
   return { ok: true, salt: data.slice(0, 16), verifier: [data[16], data[17]] };
 }
+// RAR5 recovery parameters (salt, KDF rounds, 8-byte password-check) for the GPU path.
+// Works for header-encrypted (-hp) archives and for ordinary per-file RAR5 encryption.
+async function rar5Params(file) {
+  if (typeof Rar === 'undefined') return { ok: false, reason: 'norar' };
+  const read = blobReader(file);
+  const hc = await Rar.headerCryptInfo(read, file.size).catch(() => null);
+  if (hc && hc.check) return { ok: true, salt: hc.salt.slice(), kdfCount: hc.kdfCount, check: hc.check.slice(0, 8) };
+  let arc;
+  try { arc = await openArchive(file); } catch (e) { return { ok: false, reason: 'open' }; }
+  if (arc.kind !== 'rar') return { ok: false, reason: 'notrar' };
+  const enc = arc.entries.filter((e) => !e.dir && e.rar5 && e.enc && e.enc.check);
+  if (!enc.length) return { ok: false, reason: 'norar5check' };
+  enc.sort((a, b) => (a.csize || 0) - (b.csize || 0));
+  const e = enc[0];
+  return { ok: true, salt: e.enc.salt.slice(), kdfCount: e.enc.kdfCount, check: e.enc.check.slice(0, 8) };
+}
 // Full CPU confirmation of a single candidate (HMAC), to confirm a GPU verifier hit.
 async function verifyOne(file, password) {
   const arc = await openArchive(file, password);
@@ -1454,9 +1470,29 @@ let pausedRecover = false;
 let resumeWaiter = null;
 function wakeRecover() { if (resumeWaiter) { const r = resumeWaiter; resumeWaiter = null; r(); } }
 
+// RAR5's key derivation is standard PBKDF2-HMAC-SHA256 (one 32-byte block), so the
+// browser's native, hardware-accelerated crypto.subtle can run it — far faster than
+// a pure-JS loop. The password-check value is fold8 of the derivation at 2^kdf + 32
+// iterations. Returns an async (pwStr)=>bool verifier, or null if unavailable.
+async function rar5NativeVerifier(salt, count, check) {
+  const subtle = (typeof self !== 'undefined' && self.crypto && self.crypto.subtle) ||
+                 (typeof crypto !== 'undefined' && crypto.subtle) || null;
+  if (!subtle) return null;
+  const saltBuf = salt.slice(); // detach from any shared archive buffer
+  const verify = async (pwStr) => {
+    const key = await subtle.importKey('raw', te.encode(pwStr), { name: 'PBKDF2' }, false, ['deriveBits']);
+    const F = new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', salt: saltBuf, iterations: count + 32, hash: 'SHA-256' }, key, 256));
+    for (let i = 0; i < 8; i++) if ((F[i] ^ F[i + 8] ^ F[i + 16] ^ F[i + 24]) !== check[i]) return false;
+    return true;
+  };
+  try { await verify('\u0000probe\u0000'); } catch (e) { return null; } // environment can't do it → caller uses JS
+  return verify;
+}
+
 async function recover(file, spec, post) {
   cancelRecover = false; pausedRecover = false; resumeWaiter = null;
-  let arc, verify;
+  let arc, verify, batchSize = 1;
+  let rar5Params = null; // { salt, kdfCount, check } → native or JS verifier, chosen below
   try {
     arc = await openArchive(file);
   } catch (e) {
@@ -1465,13 +1501,11 @@ async function recover(file, spec, post) {
     if (e.code === 'NEED_PASSWORD' && typeof Rar !== 'undefined') {
       const read = blobReader(file);
       const hc = await Rar.headerCryptInfo(read, file.size);
-      if (hc && hc.check) {
-        const v = Rar.headerVerifier(hc);
-        verify = (pw) => v(pw);
-      } else { throw e; }
+      if (hc && hc.check) { rar5Params = { salt: hc.salt, kdfCount: hc.kdfCount, check: hc.check }; }
+      else { throw e; }
     } else { throw e; }
   }
-  if (!verify) {
+  if (!verify && !rar5Params) {
     if (arc.kind === 'zip') {
       const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
       if (!enc.length) throw fail('This archive is not password-protected.');
@@ -1485,12 +1519,20 @@ async function recover(file, spec, post) {
       const usable = enc.filter((e) => e.rar5 ? (e.enc && e.enc.check) : (e.size > 0 && !(e.flags & 0x03) && (e.method === 0x30 || e.unpVer >= 29)));
       if (!usable.length) throw fail('This RAR has no entry that passwords can be checked against yet (only empty, split, or filter/PPMd files).');
       usable.sort((a, b) => (a.csize || 0) - (b.csize || 0));
-      const v = await Rar.makeVerifier(usable[0], arc.read);
-      verify = (pw) => v(pw);
+      const e = usable[0];
+      if (e.rar5) { rar5Params = { salt: e.enc.salt, kdfCount: e.enc.kdfCount, check: e.enc.check }; }
+      else { const v = await Rar.makeVerifier(e, arc.read); verify = (pw) => v(pw); }
     } else {
       throw fail('Password recovery works only for ZIP and RAR archives.');
     }
   }
+  // RAR5 (per-file or header): prefer native hardware crypto; fall back to pure JS.
+  if (rar5Params) {
+    const native = await rar5NativeVerifier(rar5Params.salt, 1 << rar5Params.kdfCount, rar5Params.check);
+    if (native) { verify = native; batchSize = 128; } // native can overlap many derivations
+    else { const v = Rar.headerVerifier(rar5Params); verify = (pw) => v(pw); }
+  }
+  if (!verify) throw fail('Could not set up password recovery for this archive.');
 
   const skip = Math.max(0, spec.skip || 0);
   let gen, total;
@@ -1506,9 +1548,21 @@ async function recover(file, spec, post) {
 
   let tried = skip;                                  // resume counter
   let skipRemaining = spec.mode === 'mask' ? 0 : skip; // dict fast-forwards by iterating
-  let verified = 0;
+  let verified = 0, lastYield = 0;
   const start = Date.now();
   let lastPost = 0;
+  let buf = [];
+  // Verify a filled batch; candidates in a batch run concurrently (native crypto
+  // overlaps them). Returns true once a hit has been posted so the caller stops.
+  const runBatch = async () => {
+    const pws = buf; buf = [];
+    const results = await Promise.all(pws.map((pw) => verify(pw)));
+    for (let i = 0; i < pws.length; i++) {
+      tried++; verified++;
+      if (results[i]) { post({ type: 'recoverHit', password: pws[i], tried, ms: Date.now() - start }); return true; }
+    }
+    return false;
+  };
   for (const pw of gen) {
     if (skipRemaining > 0) { skipRemaining--; continue; }
     if (cancelRecover) { post({ type: 'recoverCancelled', tried }); return; }
@@ -1518,17 +1572,21 @@ async function recover(file, spec, post) {
       if (cancelRecover) { post({ type: 'recoverCancelled', tried }); return; }
       lastPost = 0;
     }
-    tried++; verified++;
-    if (await verify(pw)) { post({ type: 'recoverHit', password: pw, tried, ms: Date.now() - start }); return; }
-    if (verified % 128 === 0) {
-      const now = Date.now();
-      if (now - lastPost >= 100) {
-        lastPost = now;
-        post({ type: 'recoverProgress', tried, total, rate: Math.round(verified / ((now - start) / 1000 || 1)) });
+    buf.push(pw);
+    if (buf.length >= batchSize) {
+      if (await runBatch()) return;
+      if (verified - lastYield >= 128) {
+        lastYield = verified;
+        const now = Date.now();
+        if (now - lastPost >= 100) {
+          lastPost = now;
+          post({ type: 'recoverProgress', tried, total, rate: Math.round(verified / ((now - start) / 1000 || 1)) });
+        }
+        await new Promise((r) => setTimeout(r)); // yield so pause/cancel messages can arrive
       }
-      await new Promise((r) => setTimeout(r)); // yield so pause/cancel messages can arrive
     }
   }
+  if (buf.length && await runBatch()) return;
   post({ type: 'recoverDone', tried, ms: Date.now() - start });
 }
 
@@ -1607,6 +1665,8 @@ if (typeof self !== 'undefined' && typeof importScripts === 'function') {
         post({ type: 'done' });
       } else if (m.cmd === 'aesParams') {
         post({ type: 'done', params: await aesParams(m.file) });
+      } else if (m.cmd === 'rar5Params') {
+        post({ type: 'done', params: await rar5Params(m.file) });
       } else if (m.cmd === 'verifyOne') {
         post({ type: 'done', match: await verifyOne(m.file, m.password) });
       } else if (m.cmd === 'convert') {

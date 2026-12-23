@@ -1,5 +1,11 @@
 # Changelog
 
+### 0.15.0 — 2026-12-23 — Much faster RAR5 password recovery (native crypto + GPU)
+- **RAR5 recovery now uses the browser's native, hardware-accelerated crypto** (`crypto.subtle` PBKDF2-HMAC-SHA256) and checks many candidates at once — on the order of ~30× faster than the previous pure-JS loop, in any browser
+- **GPU acceleration for RAR5** (WebGPU): a from-scratch SHA-256 / PBKDF2 compute shader runs thousands of candidates in parallel. The “Use GPU” switch now lights up for encrypted RAR5 archives (including header-encrypted ones), not just ZIP-AES. Self-tested against a known vector before use, with automatic CPU fallback if the GPU can't run it
+- Fixed the wildly optimistic time estimate for RAR recovery (it had used the fast ZIP rate); RAR4/RAR5, CPU/GPU now each show a realistic estimate
+- Note: RAR never uses ZipCrypto — it's always AES with a deliberately slow key derivation, so recovery is still a brute-force/dictionary effort; these changes make each guess much cheaper
+
 ### 0.14.0 — 2026-12-23 — Open & recover header-encrypted RAR5 archives
 - **Open RAR5 archives whose whole file list is encrypted** (`-hp`): until now these showed “0 files” and gave no way in, because even the names are AES-256 encrypted. Zip-It now detects the archive encryption header, asks for the password, decrypts each block header, and lists and extracts normally — clean-room, reusing the RAR5 key derivation
 - **Password recovery works on them too**, even though nothing can be listed yet: candidates are checked against the archive's built-in password-check value (fast and content-independent)

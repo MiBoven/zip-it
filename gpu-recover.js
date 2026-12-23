@@ -91,9 +91,109 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
 }
 `;
 
+  // RAR5 recovery shader: PBKDF2-HMAC-SHA256 (the RAR5 key derivation is standard
+  // PBKDF2, one 32-byte block). Each thread runs `iterations` rounds for one candidate
+  // and compares the 8-byte password-check fold against the archive's stored value.
+  const WGSL_RAR5 = `
+struct Params {
+  iterations : u32,   // total PBKDF2 rounds (2^kdf + 32)
+  count : u32,
+  check0 : u32, check1 : u32,   // target fold, big-endian words
+  salt0 : u32, salt1 : u32, salt2 : u32, salt3 : u32,
+};
+@group(0) @binding(0) var<uniform> P : Params;
+@group(0) @binding(1) var<storage, read> pwords : array<u32>;
+@group(0) @binding(2) var<storage, read_write> found : atomic<u32>;
+
+var<private> K : array<u32,64> = array<u32,64>(
+  0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+  0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+  0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+  0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+  0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+  0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+  0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+  0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u);
+
+fn rotr(x:u32,n:u32)->u32 { return (x>>n)|(x<<(32u-n)); }
+
+fn sha256blk(h: ptr<function, array<u32,8>>, win: ptr<function, array<u32,16>>) {
+  var W : array<u32,64>;
+  for (var i=0u;i<16u;i=i+1u){ W[i]=(*win)[i]; }
+  for (var i=16u;i<64u;i=i+1u){
+    let s0 = rotr(W[i-15u],7u)^rotr(W[i-15u],18u)^(W[i-15u]>>3u);
+    let s1 = rotr(W[i-2u],17u)^rotr(W[i-2u],19u)^(W[i-2u]>>10u);
+    W[i] = W[i-16u]+s0+W[i-7u]+s1;
+  }
+  var a=(*h)[0]; var b=(*h)[1]; var c=(*h)[2]; var d=(*h)[3];
+  var e=(*h)[4]; var f=(*h)[5]; var g=(*h)[6]; var hh=(*h)[7];
+  for (var i=0u;i<64u;i=i+1u){
+    let S1 = rotr(e,6u)^rotr(e,11u)^rotr(e,25u);
+    let ch = (e&f)^((~e)&g);
+    let t1 = hh+S1+ch+K[i]+W[i];
+    let S0 = rotr(a,2u)^rotr(a,13u)^rotr(a,22u);
+    let maj = (a&b)^(a&c)^(b&c);
+    let t2 = S0+maj;
+    hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+  }
+  (*h)[0]=(*h)[0]+a; (*h)[1]=(*h)[1]+b; (*h)[2]=(*h)[2]+c; (*h)[3]=(*h)[3]+d;
+  (*h)[4]=(*h)[4]+e; (*h)[5]=(*h)[5]+f; (*h)[6]=(*h)[6]+g; (*h)[7]=(*h)[7]+hh;
+}
+
+// 20-byte message with a 64-byte-pad midstate: total 84 bytes = 672 bits.
+fn hashMid20(mid: array<u32,8>, m0:u32,m1:u32,m2:u32,m3:u32,m4:u32) -> array<u32,8> {
+  var blk : array<u32,16>;
+  blk[0]=m0; blk[1]=m1; blk[2]=m2; blk[3]=m3; blk[4]=m4; blk[5]=0x80000000u;
+  for (var i=6u;i<16u;i=i+1u){ blk[i]=0u; }
+  blk[15]=672u;
+  var h=mid; sha256blk(&h,&blk); return h;
+}
+// 32-byte message: total 96 bytes = 768 bits.
+fn hashMid32(mid: array<u32,8>, msg: array<u32,8>) -> array<u32,8> {
+  var blk : array<u32,16>;
+  for (var i=0u;i<8u;i=i+1u){ blk[i]=msg[i]; }
+  blk[8]=0x80000000u;
+  for (var i=9u;i<16u;i=i+1u){ blk[i]=0u; }
+  blk[15]=768u;
+  var h=mid; sha256blk(&h,&blk); return h;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
+  let idx = gid.x;
+  if (idx >= P.count) { return; }
+  let base = idx * 16u;
+  var hi : array<u32,8>; var ho : array<u32,8>;
+  hi[0]=0x6a09e667u; hi[1]=0xbb67ae85u; hi[2]=0x3c6ef372u; hi[3]=0xa54ff53au;
+  hi[4]=0x510e527fu; hi[5]=0x9b05688cu; hi[6]=0x1f83d9abu; hi[7]=0x5be0cd19u;
+  ho = hi;
+  var bi : array<u32,16>; var bo : array<u32,16>;
+  for (var i=0u;i<16u;i=i+1u){
+    let kw = pwords[base + i];
+    bi[i] = kw ^ 0x36363636u;
+    bo[i] = kw ^ 0x5c5c5c5cu;
+  }
+  sha256blk(&hi,&bi);
+  sha256blk(&ho,&bo);
+  var inner = hashMid20(hi, P.salt0,P.salt1,P.salt2,P.salt3, 1u); // HMAC(salt||0001)
+  var u = hashMid32(ho, inner);
+  var T = u;
+  for (var j=2u; j<=P.iterations; j=j+1u) {
+    inner = hashMid32(hi, u);
+    u = hashMid32(ho, inner);
+    for (var k=0u;k<8u;k=k+1u){ T[k]=T[k]^u[k]; }
+  }
+  let fold0 = T[0]^T[2]^T[4]^T[6];
+  let fold1 = T[1]^T[3]^T[5]^T[7];
+  if (fold0 == P.check0 && fold1 == P.check1) { atomicMin(&found, idx); }
+}
+`;
+
   let device = null;
   let pipeline = null;
+  let pipelineRar5 = null;
   let ready = null;       // Promise<boolean>
+  let readyRar5 = null;   // Promise<boolean>
   const STRIDE = 16;      // u32 per candidate (64 bytes)
   const te = new TextEncoder();
 
@@ -199,11 +299,90 @@ fn main(@builtin(global_invocation_id) gid : vec3<u32>) {
     return ready;
   }
 
+  async function initRar5Pipeline() {
+    if (!device && !(await initDevice())) return false;
+    if (pipelineRar5) return true;
+    try {
+      const module = device.createShaderModule({ code: WGSL_RAR5 });
+      pipelineRar5 = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
+      return true;
+    } catch (e) { pipelineRar5 = null; return false; }
+  }
+
+  // Run one RAR5 batch on the GPU. params: {salt:Uint8Array(16), check:Uint8Array(>=8),
+  // iterations}. Returns the 0-based index of the first candidate whose 8-byte check
+  // matches, or -1. The fold is 64-bit, so a match needs no CPU confirmation.
+  async function runBatchRar5(encoded, params) {
+    const count = encoded.length;
+    const words = packCandidates(encoded);
+    const pwBuf = device.createBuffer({ size: words.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(pwBuf, 0, words);
+
+    const salt = params.salt, chk = params.check;
+    const be = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+    const uni = new Uint32Array([params.iterations, count, be(chk, 0), be(chk, 4), be(salt, 0), be(salt, 4), be(salt, 8), be(salt, 12)]);
+    const uniBuf = device.createBuffer({ size: uni.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(uniBuf, 0, uni);
+
+    const foundBuf = device.createBuffer({ size: 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    device.queue.writeBuffer(foundBuf, 0, new Uint32Array([0xFFFFFFFF]));
+    const readBuf = device.createBuffer({ size: 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+
+    const bind = device.createBindGroup({
+      layout: pipelineRar5.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniBuf } },
+        { binding: 1, resource: { buffer: pwBuf } },
+        { binding: 2, resource: { buffer: foundBuf } }
+      ]
+    });
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginComputePass();
+    pass.setPipeline(pipelineRar5);
+    pass.setBindGroup(0, bind);
+    pass.dispatchWorkgroups(Math.ceil(count / 64));
+    pass.end();
+    enc.copyBufferToBuffer(foundBuf, 0, readBuf, 0, 4);
+    device.queue.submit([enc.finish()]);
+    await readBuf.mapAsync(GPUMapMode.READ);
+    const res = new Uint32Array(readBuf.getMappedRange())[0];
+    readBuf.unmap();
+    pwBuf.destroy(); uniBuf.destroy(); foundBuf.destroy(); readBuf.destroy();
+    return res === 0xFFFFFFFF ? -1 : res;
+  }
+
+  // Self-test the RAR5 shader against a Web Crypto ground truth at low iterations.
+  async function selfTestRar5() {
+    const salt = new Uint8Array(16);
+    for (let i = 0; i < 16; i++) salt[i] = (i * 29 + 7) & 0xff;
+    const ITER = 37; // small for speed; shader must match PBKDF2 at this many rounds
+    const key = await crypto.subtle.importKey('raw', te.encode('Sommer2024'), 'PBKDF2', false, ['deriveBits']);
+    const F = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: ITER, hash: 'SHA-256' }, key, 256));
+    const check = new Uint8Array(8);
+    for (let i = 0; i < 32; i++) check[i % 8] ^= F[i];
+    const batch = ['wrong1', 'x', 'nope', 'Sommer2024', 'another'].map((s) => te.encode(s));
+    const hit = await runBatchRar5(batch, { salt, check, iterations: ITER });
+    if (hit !== 3) return false;
+    const none = await runBatchRar5(['aaa', 'bbb'].map((s) => te.encode(s)), { salt, check, iterations: ITER });
+    return none === -1;
+  }
+
+  async function ensureReadyRar5() {
+    if (readyRar5) return readyRar5;
+    readyRar5 = (async () => {
+      if (!(await initRar5Pipeline())) return false;
+      try { return await selfTestRar5(); } catch (e) { return false; }
+    })();
+    return readyRar5;
+  }
+
   return {
     supported,
     // Resolves true only if WebGPU works AND the shader passes the self-test.
     isAvailable: ensureReady,
+    isAvailableRar5: ensureReadyRar5,
     runBatch,
+    runBatchRar5,
     STRIDE
   };
 })();

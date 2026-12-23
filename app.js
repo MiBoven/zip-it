@@ -1,7 +1,7 @@
 /* Zip-It — UI logic. All archive work happens in worker.js. */
 'use strict';
 
-const APP_VERSION = '0.14.0';
+const APP_VERSION = '0.15.0';
 const $ = (id) => document.getElementById(id);
 
 // ---------- Settings ----------
@@ -1102,7 +1102,7 @@ function showEncVerdict(files) {
 }
 
 // ---------- Password recovery (its own worker, so Cancel can hard-stop it) ----------
-const RECOVER_RATE = { aes: 1200, zipcrypto: 150000 }; // rough guesses/sec for time estimates
+const RECOVER_RATE = { aes: 1200, zipcrypto: 150000, rar4: 35, rar5: 300, rar5gpu: 20000 }; // rough guesses/sec for time estimates
 const RECOVER_CAP = { aes: 8e6, zipcrypto: 2e9 };
 const MASK_LEN = { '#': 10, '?': 26, '^': 26, '@': 52, '*': 62, '!': 11 };
 let recoverWorker = null;
@@ -1132,8 +1132,18 @@ function archiveIsAes() {
   const enc = (arc ? arc.info.entries : []).filter((e) => e.encrypted);
   return enc.length > 0 && enc.every((e) => e.aes);
 }
-function recoverRate() { return archiveIsAes() ? RECOVER_RATE.aes : RECOVER_RATE.zipcrypto; }
-function recoverCap() { return archiveIsAes() ? RECOVER_CAP.aes : RECOVER_CAP.zipcrypto; }
+function archiveFormat() { return arc ? arc.info.format : ''; }
+function recoverRate() {
+  const f = archiveFormat();
+  if (f === 'RAR') return RECOVER_RATE.rar4;                               // RAR4: pure-JS SHA-1 KDF (slow)
+  if (f === 'RAR5') return useGpu() ? RECOVER_RATE.rar5gpu : RECOVER_RATE.rar5; // RAR5: native crypto, or GPU
+  return archiveIsAes() ? RECOVER_RATE.aes : RECOVER_RATE.zipcrypto;
+}
+function recoverCap() {
+  const f = archiveFormat();
+  if (f === 'RAR' || f === 'RAR5') return RECOVER_CAP.aes;                 // slow KDFs → keep mask space bounded
+  return archiveIsAes() ? RECOVER_CAP.aes : RECOVER_CAP.zipcrypto;
+}
 
 function estimateTime(count) {
   const sec = count / recoverRate();
@@ -1400,13 +1410,24 @@ async function checkGpu() {
   if (!window.GpuRecover || !GpuRecover.supported() || !arc) { row.hidden = true; return; }
   row.hidden = false; tog.disabled = true; hint.textContent = 'checking…';
   try {
+    const isRar = arc.info.format === 'RAR' || arc.info.format === 'RAR5';
+    if (isRar) {
+      const pr = await callWorker({ cmd: 'rar5Params', file: arc.file });
+      const pp = pr.params;
+      if (!pp || !pp.ok) { hint.textContent = 'only for encrypted RAR5 archives'; tog.checked = false; tog.disabled = true; return; }
+      gpuParams = { kind: 'rar5', salt: new Uint8Array(pp.salt), check: new Uint8Array(pp.check), iterations: (1 << pp.kdfCount) + 32 };
+      const avail = await GpuRecover.isAvailableRar5();
+      if (!avail) { hint.textContent = 'GPU unavailable — using CPU'; tog.checked = false; tog.disabled = true; return; }
+      gpuReady = true; tog.disabled = false; tog.checked = true; hint.textContent = 'faster, runs on your GPU';
+      return;
+    }
     const pr = await callWorker({ cmd: 'aesParams', file: arc.file });
     const pp = pr.params;
     if (!pp || !pp.ok) {
       hint.textContent = (pp && pp.reason === 'notaes256') ? 'only for AES-256 archives' : 'not available for this archive';
       tog.checked = false; tog.disabled = true; return;
     }
-    gpuParams = { salt: new Uint8Array(pp.salt), verifier: pp.verifier, iterations: 1000 };
+    gpuParams = { kind: 'zip', salt: new Uint8Array(pp.salt), verifier: pp.verifier, iterations: 1000 };
     const avail = await GpuRecover.isAvailable();
     if (!avail) { hint.textContent = 'GPU unavailable — using CPU'; tog.checked = false; tog.disabled = true; return; }
     gpuReady = true; tog.disabled = false; tog.checked = true; hint.textContent = 'faster, runs on your GPU';
@@ -1483,7 +1504,10 @@ async function startRecoverGpu(spec, params) {
   let tried = skip, verified = 0;
   const start = performance.now();
   let lastPost = 0;
-  const BATCH = 8192;
+  // RAR5 runs ~32k iterations per candidate (vs 1k for ZIP-AES), so each dispatch does
+  // far more work — keep the batch small so a single dispatch stays well under any GPU
+  // watchdog timeout.
+  const BATCH = params.kind === 'rar5' ? 2048 : 8192;
   try {
     for (;;) {
       if (gpuCancel) { resetRecoverUI(); return; }
@@ -1503,9 +1527,15 @@ async function startRecoverGpu(spec, params) {
         if (bytes.length <= 64) { strings.push(n.value); encoded.push(bytes); }
       }
       if (encoded.length) {
-        const hit = await GpuRecover.runBatch(encoded, params);
+        const hit = params.kind === 'rar5'
+          ? await GpuRecover.runBatchRar5(encoded, params)
+          : await GpuRecover.runBatch(encoded, params);
         if (hit >= 0) {
           const pw = strings[hit];
+          if (params.kind === 'rar5') {
+            // The RAR5 fold is 64-bit — a match is certain, no CPU confirmation needed.
+            clearRecoverProgress(); finishRecover(pw, { tried, ms: performance.now() - start }); return;
+          }
           const conf = await callWorker({ cmd: 'verifyOne', file: arc.file, password: pw });
           if (conf.match) { clearRecoverProgress(); finishRecover(pw, { tried, ms: performance.now() - start }); return; }
           // 2-byte false positive — keep going
