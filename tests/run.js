@@ -123,8 +123,8 @@ async function testUnpack29Local() {
       let out;
       try { out = await Rar.extract(arc, e, makeRead(buf)); }
       catch (err) {
-        // Only genuine not-yet-implemented features may be skipped.
-        ok(/TODO/.test(err.code || ''), `${f}:${e.path} unexpected error: ${err.message}`);
+        // Only genuine not-yet-implemented features (or needing a password) may be skipped.
+        ok(/TODO/.test(err.code || '') || err.code === 'NEED_PASSWORD', `${f}:${e.path} unexpected error: ${err.message}`);
         continue;
       }
       ok(out.length === e.size, `${f}:${e.path} size`);
@@ -136,6 +136,27 @@ async function testUnpack29Local() {
   ok(compressedPasses > 0, 'at least one v29-compressed entry decoded (need fixtures in examples/_dl)');
 }
 
+// Optional: RAR4 encryption. jr-rar4-content-enc.rar (junrar) holds a 10-byte
+// file encrypted with password "test"; a wrong password must be rejected.
+async function testRar4Crypt() {
+  const p = path.join(__dirname, '..', 'examples', '_dl', 'jr-rar4-content-enc.rar');
+  if (!fs.existsSync(p)) { console.log('RAR4 crypto: (fixture missing — skipped)'); return; }
+  console.log('RAR4 crypto: decrypt with password');
+  const buf = fs.readFileSync(p);
+  const arc = await Rar.open(makeRead(buf), buf.length);
+  const e = arc.entries[0];
+  ok(e.encrypted, 'entry is encrypted');
+  const right = await Rar.extract(arc, e, makeRead(buf), 'test');
+  ok(right.length === e.size && Rar.crc32(right) === e.crc, 'correct password decrypts + CRC matches');
+  let rejected = false;
+  try { await Rar.extract(arc, e, makeRead(buf), 'nope'); } catch (err) { rejected = true; } // any error = not extracted
+  ok(rejected, 'wrong password does not extract');
+  // verifier used by recovery
+  const verify = await Rar.makeVerifier(e, makeRead(buf));
+  ok(verify('test') === true, 'verifier accepts correct password');
+  ok(verify('nope') === false, 'verifier rejects wrong password');
+}
+
 async function main() {
   // Ensure fixtures exist.
   if (!fs.existsSync(path.join(FIX, 'stored-rar4.rar'))) {
@@ -144,6 +165,7 @@ async function main() {
   await testStoredRar4();
   await testRar5Examples();
   await testUnpack29Local();
+  await testRar4Crypt();
   console.log(`\n${fail === 0 ? 'OK' : 'FAILED'} — ${pass} passed, ${fail} failed`);
   process.exit(fail === 0 ? 0 : 1);
 }

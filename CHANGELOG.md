@@ -1,5 +1,11 @@
 # Changelog
 
+### 0.10.0 — 2026-12-23 — Open & recover encrypted RAR4 archives
+- **Open password-protected RAR4 archives** (AES-128, data-only encryption): enter the password and extract, for both compressed (v29) and stored entries. Uses a self-written RAR4 key derivation (SHA-1 over 262,144 rounds, password as UTF-16LE + salt) and AES-128-CBC — clean-room, no third-party libraries
+- **Password recovery now also works for RAR4** (dictionary & mask attacks), next to ZIP. For RAR it runs on the CPU for now (the WebGPU path stays ZIP / AES-256 only)
+- A wrong password is reported clearly, and extraction verifies the CRC-32 of the result
+- Not yet: header-encrypted RAR (`-hp`, where the file list itself is hidden), RAR5 encryption, and encrypted entries that need a VM filter or PPMd
+
 ### 0.9.0 — 2026-12-23 — Read RAR archives (RAR4 & RAR5) + RAR4 decompression
 - **Open and list RAR archives** — both the classic **RAR4** (1.5–4.x) and the newer **RAR5** format. Zip-It shows the entries (names, sizes, and whether an entry is encrypted) via a new self-written RAR reader (`rar.js`, clean-room, no third-party libraries)
 - **Extract uncompressed (stored) entries** from RAR4 and RAR5, with CRC-32 verification

@@ -1457,12 +1457,26 @@ function wakeRecover() { if (resumeWaiter) { const r = resumeWaiter; resumeWaite
 async function recover(file, spec, post) {
   cancelRecover = false; pausedRecover = false; resumeWaiter = null;
   const arc = await openArchive(file);
-  if (arc.kind !== 'zip') throw fail('Password recovery works only for ZIP archives.');
-  const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
-  if (!enc.length) throw fail('This archive is not password-protected.');
-  if (enc.some((e) => e.flags & 0x40)) throw fail('Strong (PKWARE) encryption is not supported.');
-  enc.sort((a, b) => (a.csize || 0) - (b.csize || 0));
-  const verify = await makeVerifier(arc, enc[0]);
+  let verify;
+  if (arc.kind === 'zip') {
+    const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
+    if (!enc.length) throw fail('This archive is not password-protected.');
+    if (enc.some((e) => e.flags & 0x40)) throw fail('Strong (PKWARE) encryption is not supported.');
+    enc.sort((a, b) => (a.csize || 0) - (b.csize || 0));
+    const v = await makeVerifier(arc, enc[0]);
+    verify = (pw) => v(te.encode(pw));
+  } else if (arc.kind === 'rar') {
+    const enc = arc.entries.filter((e) => !e.dir && e.encrypted);
+    if (!enc.length) throw fail('This archive is not password-protected.');
+    if (enc.some((e) => e.rar5)) throw fail('Password recovery for RAR5 is not supported yet.');
+    const usable = enc.filter((e) => e.size > 0 && !(e.flags & 0x03) && (e.method === 0x30 || e.unpVer >= 29));
+    if (!usable.length) throw fail('This RAR has no entry that passwords can be checked against yet (only empty, split, or filter/PPMd files).');
+    usable.sort((a, b) => (a.csize || 0) - (b.csize || 0));
+    const v = await Rar.makeVerifier(usable[0], arc.read);
+    verify = (pw) => v(pw);
+  } else {
+    throw fail('Password recovery works only for ZIP and RAR archives.');
+  }
 
   const skip = Math.max(0, spec.skip || 0);
   let gen, total;
@@ -1491,7 +1505,7 @@ async function recover(file, spec, post) {
       lastPost = 0;
     }
     tried++; verified++;
-    if (await verify(te.encode(pw))) { post({ type: 'recoverHit', password: pw, tried, ms: Date.now() - start }); return; }
+    if (await verify(pw)) { post({ type: 'recoverHit', password: pw, tried, ms: Date.now() - start }); return; }
     if (verified % 128 === 0) {
       const now = Date.now();
       if (now - lastPost >= 100) {

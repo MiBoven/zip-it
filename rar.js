@@ -464,29 +464,195 @@ const Rar = (() => {
     return win.slice(0, unpSize);
   }
 
+  // =====================================================================
+  // RAR4 encryption: SHA-1 key derivation (UTF-16LE password + 8-byte salt,
+  // 0x40000 rounds) and AES-128-CBC. Clean-room.
+  // =====================================================================
+  // --- incremental SHA-1 (big-endian, with copyable state for IV snapshots) ---
+  function sha1Create() { return { h0: 0x67452301 | 0, h1: 0xEFCDAB89 | 0, h2: 0x98BADCFE | 0, h3: 0x10325476 | 0, h4: 0xC3D2E1F0 | 0, buf: new Uint8Array(64), bufLen: 0, total: 0 }; }
+  const SHA1_W = new Int32Array(80);
+  function sha1Block(s, p, off) {
+    const w = SHA1_W;
+    for (let i = 0; i < 16; i++) w[i] = (p[off + i * 4] << 24) | (p[off + i * 4 + 1] << 16) | (p[off + i * 4 + 2] << 8) | p[off + i * 4 + 3];
+    for (let i = 16; i < 80; i++) { const v = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]; w[i] = (v << 1) | (v >>> 31); }
+    let a = s.h0, b = s.h1, c = s.h2, d = s.h3, e = s.h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5A827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC | 0; }
+      else { f = b ^ c ^ d; k = 0xCA62C1D6 | 0; }
+      const t = (((a << 5) | (a >>> 27)) + f + e + k + w[i]) | 0;
+      e = d; d = c; c = (b << 30) | (b >>> 2); b = a; a = t;
+    }
+    s.h0 = (s.h0 + a) | 0; s.h1 = (s.h1 + b) | 0; s.h2 = (s.h2 + c) | 0; s.h3 = (s.h3 + d) | 0; s.h4 = (s.h4 + e) | 0;
+  }
+  function sha1Update(s, data) {
+    let i = 0; s.total += data.length;
+    if (s.bufLen > 0) { while (s.bufLen < 64 && i < data.length) s.buf[s.bufLen++] = data[i++]; if (s.bufLen === 64) { sha1Block(s, s.buf, 0); s.bufLen = 0; } }
+    for (; i + 64 <= data.length; i += 64) sha1Block(s, data, i);
+    while (i < data.length) s.buf[s.bufLen++] = data[i++];
+  }
+  function sha1Copy(s) { const n = sha1Create(); n.h0 = s.h0; n.h1 = s.h1; n.h2 = s.h2; n.h3 = s.h3; n.h4 = s.h4; n.buf = s.buf.slice(); n.bufLen = s.bufLen; n.total = s.total; return n; }
+  function sha1Final(s) {
+    const total = s.total;
+    const padLen = (s.bufLen < 56) ? (56 - s.bufLen) : (120 - s.bufLen);
+    const tail = new Uint8Array(padLen + 8);
+    tail[0] = 0x80;
+    const hi = Math.floor(total / 0x20000000), lo = (total * 8) >>> 0;
+    tail[padLen] = (hi >>> 24) & 0xff; tail[padLen + 1] = (hi >>> 16) & 0xff; tail[padLen + 2] = (hi >>> 8) & 0xff; tail[padLen + 3] = hi & 0xff;
+    tail[padLen + 4] = (lo >>> 24) & 0xff; tail[padLen + 5] = (lo >>> 16) & 0xff; tail[padLen + 6] = (lo >>> 8) & 0xff; tail[padLen + 7] = lo & 0xff;
+    sha1Update(s, tail);
+    const out = new Uint8Array(20), hs = [s.h0, s.h1, s.h2, s.h3, s.h4];
+    for (let i = 0; i < 5; i++) { out[i * 4] = (hs[i] >>> 24) & 0xff; out[i * 4 + 1] = (hs[i] >>> 16) & 0xff; out[i * 4 + 2] = (hs[i] >>> 8) & 0xff; out[i * 4 + 3] = hs[i] & 0xff; }
+    return out;
+  }
+
+  // --- AES-128 (decrypt) ---
+  const AES_SBOX = new Uint8Array([
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16]);
+  const AES_INV = (() => { const t = new Uint8Array(256); for (let i = 0; i < 256; i++) t[AES_SBOX[i]] = i; return t; })();
+  function gmul(a, b) { let p = 0; for (let i = 0; i < 8; i++) { if (b & 1) p ^= a; const hi = a & 0x80; a = (a << 1) & 0xff; if (hi) a ^= 0x1b; b >>= 1; } return p & 0xff; }
+  function aesKeyExpansion(key) {
+    const w = new Uint8Array(176); w.set(key.subarray(0, 16));
+    const rcon = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+    for (let i = 16; i < 176; i += 4) {
+      let t0 = w[i - 4], t1 = w[i - 3], t2 = w[i - 2], t3 = w[i - 1];
+      if (i % 16 === 0) { const tmp = t0; t0 = AES_SBOX[t1] ^ rcon[(i / 16) - 1]; t1 = AES_SBOX[t2]; t2 = AES_SBOX[t3]; t3 = AES_SBOX[tmp]; }
+      w[i] = w[i - 16] ^ t0; w[i + 1] = w[i - 15] ^ t1; w[i + 2] = w[i - 14] ^ t2; w[i + 3] = w[i - 13] ^ t3;
+    }
+    const rk = []; for (let r = 0; r < 11; r++) rk.push(w.subarray(r * 16, r * 16 + 16)); return rk;
+  }
+  function aesDecryptBlock(block, rk, out) {
+    const s = out; for (let i = 0; i < 16; i++) s[i] = block[i] ^ rk[10][i];
+    for (let round = 9; round >= 0; round--) {
+      // InvShiftRows
+      let t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
+      t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+      t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
+      // InvSubBytes
+      for (let i = 0; i < 16; i++) s[i] = AES_INV[s[i]];
+      // AddRoundKey
+      const k = rk[round]; for (let i = 0; i < 16; i++) s[i] ^= k[i];
+      // InvMixColumns (skip on the final round)
+      if (round > 0) {
+        for (let c = 0; c < 16; c += 4) {
+          const a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
+          s[c]     = gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9);
+          s[c + 1] = gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13);
+          s[c + 2] = gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11);
+          s[c + 3] = gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14);
+        }
+      }
+    }
+  }
+  function aesCbcDecrypt(data, key, iv) {
+    const rk = aesKeyExpansion(key);
+    const n = data.length & ~15;
+    const out = new Uint8Array(n), blk = new Uint8Array(16);
+    let prev = iv;
+    for (let off = 0; off < n; off += 16) {
+      aesDecryptBlock(data.subarray(off, off + 16), rk, blk);
+      for (let i = 0; i < 16; i++) out[off + i] = blk[i] ^ prev[i];
+      prev = data.subarray(off, off + 16);
+    }
+    return out;
+  }
+
+  // RAR4 key derivation: password as UTF-16LE + 8-byte salt (if present),
+  // hashed with SHA-1 over 0x40000 rounds; 16 IV bytes snapshotted along the way;
+  // the AES key is the final digest with each 32-bit word byte-reversed.
+  function rar4DeriveKeyIV(passwordStr, salt) {
+    const pwLen = passwordStr.length;
+    const saltLen = salt ? 8 : 0;
+    const rawLen = pwLen * 2 + saltLen;
+    const raw = new Uint8Array(rawLen + 3);
+    for (let i = 0; i < pwLen; i++) { const c = passwordStr.charCodeAt(i); raw[i * 2] = c & 0xff; raw[i * 2 + 1] = (c >> 8) & 0xff; }
+    if (salt) raw.set(salt.subarray(0, 8), pwLen * 2);
+    const sha = sha1Create();
+    const iv = new Uint8Array(16);
+    const ROUNDS = 0x40000;
+    for (let i = 0; i < ROUNDS; i++) {
+      raw[rawLen] = i & 0xff; raw[rawLen + 1] = (i >> 8) & 0xff; raw[rawLen + 2] = (i >> 16) & 0xff;
+      sha1Update(sha, raw);
+      if ((i & 0x3fff) === 0) { const d = sha1Final(sha1Copy(sha)); iv[i >> 14] = d[19]; }
+    }
+    const d = sha1Final(sha);
+    const key = new Uint8Array(16);
+    for (let w = 0; w < 4; w++) for (let b = 0; b < 4; b++) key[w * 4 + b] = d[w * 4 + (3 - b)];
+    return { key, iv };
+  }
+
   // ---------- extraction ----------
   async function extract(arc, e, read, password) {
     if (e.dir) return new Uint8Array(0);
     if (!e.rar5 && (e.flags & 0x03)) throw err('This file is split across multiple RAR volumes — not supported yet.', 'RAR_SPLIT_TODO');
-    if (e.encrypted) throw err('This RAR entry is password-protected — encryption is not supported yet.', 'RAR_ENC_TODO');
-    const stored = e.rar5 ? e.method === 0 : e.method === 0x30;
-    const data = await read(e.offset, e.csize);
-    if (stored) {
-      const out = data.length === e.csize ? data : data.subarray(0, e.csize);
-      if (out.length !== e.size) throw err('RAR: stored size mismatch.');
-      if ((!e.rar5 || e.hasCrc) && crc32(out) !== e.crc) throw err('RAR: CRC mismatch (damaged data).', 'CRC');
-      return out;
+    let data = await read(e.offset, e.csize);
+    if (e.encrypted) {
+      if (e.rar5) throw err('RAR5 encryption is not supported yet.', 'RAR_ENC_TODO');
+      if (password == null || password === '') throw err('This archive is password-protected. Please enter the password.', 'NEED_PASSWORD');
+      const { key, iv } = rar4DeriveKeyIV(password, e.salt);
+      data = aesCbcDecrypt(data, key, iv);
     }
-    if (e.rar5) throw err('RAR5 compressed entries are not supported yet.', 'RAR_PACK_TODO');
-    if (e.unpVer >= 29) {
-      const out = unpack29(data.subarray(0, e.csize), e.size);
-      if (crc32(out) !== e.crc) throw err('RAR: CRC mismatch after decompression.', 'CRC');
-      return out;
+    try {
+      const stored = e.rar5 ? e.method === 0 : e.method === 0x30;
+      if (stored) {
+        const out = (data.length === e.size ? data : data.subarray(0, e.size)).slice();
+        if (out.length !== e.size) throw err('RAR: stored size mismatch.');
+        if ((!e.rar5 || e.hasCrc) && crc32(out) !== e.crc) throw err('RAR: CRC mismatch (damaged data).', 'CRC');
+        return out;
+      }
+      if (e.rar5) throw err('RAR5 compressed entries are not supported yet.', 'RAR_PACK_TODO');
+      if (e.unpVer >= 29) {
+        const out = unpack29(data, e.size);
+        if (crc32(out) !== e.crc) throw err('RAR: CRC mismatch after decompression.', 'CRC');
+        return out;
+      }
+      throw err('Older RAR compression (v' + e.unpVer + ') is not supported yet.', 'RAR_PACK_TODO');
+    } catch (ex) {
+      if (e.encrypted && !/TODO/.test(ex.code || '')) throw err('Wrong password or damaged data.', 'WRONG_PASSWORD');
+      throw ex;
     }
-    throw err('Older RAR compression (v' + e.unpVer + ') is not supported yet.', 'RAR_PACK_TODO');
   }
 
-  return { sniff, open, extract, crc32, _decodeNameRar4: decodeNameRar4 };
+  // Build a fast password verifier bound to one small encrypted RAR4 entry.
+  // Reads the encrypted bytes once; the returned sync function tests a password
+  // string by deriving the key, decrypting and decoding, then checking the CRC.
+  // (The 0x40000-round KDF dominates the cost — see rar4DeriveKeyIV / GPU later.)
+  async function makeVerifier(e, read) {
+    if (!e.encrypted) throw err('Entry is not encrypted.');
+    if (e.rar5) throw err('RAR5 recovery is not supported yet.', 'RAR5_TODO');
+    if (e.flags & 0x03) throw err('Split entry cannot be used for recovery.', 'RAR_SPLIT_TODO');
+    const stored = e.method === 0x30;
+    if (!stored && e.unpVer < 29) throw err('This RAR compression cannot be verified yet.', 'RAR_PACK_TODO');
+    if (!e.size) throw err('Entry is empty — cannot verify a password against it.', 'RAR_EMPTY');
+    const data = await read(e.offset, e.csize);
+    return function verify(pwStr) {
+      try {
+        const { key, iv } = rar4DeriveKeyIV(pwStr, e.salt);
+        const dec = aesCbcDecrypt(data, key, iv);
+        const out = stored ? dec.subarray(0, e.size) : unpack29(dec, e.size);
+        return out.length === e.size && crc32(out) === e.crc;
+      } catch (_) { return false; }
+    };
+  }
+
+  return { sniff, open, extract, makeVerifier, rar4DeriveKeyIV, crc32, _decodeNameRar4: decodeNameRar4 };
 })();
 
 if (typeof self !== 'undefined') self.Rar = Rar;
